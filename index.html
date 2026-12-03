@@ -1812,5 +1812,541 @@ function frame(now) {
 canvas.resize();
 requestAnimationFrame(frame);
 </script>
+<script>
+/*
+  BADMINTON PRO - update.js  (add-on, load it AFTER the main <script> in index.html)
+
+  Adds:  1) REAL / TOP / SIDE camera views (buttons, keys 1 2 3, V)
+         2) slow-motion replays after every point from 3 cameras + jump-smash cinematic
+         3) match recording and HD video download (with HUD or clean)
+*/
+(() => {
+"use strict";
+if (typeof App === "undefined" || typeof Match === "undefined" || typeof app === "undefined") {
+  console.warn("update.js: put it AFTER the main game script"); return;
+}
+
+// ------------------------------------------------------------ settings
+const VIEWS = ["real", "top", "side"];
+const REPLAY_FRAMES = 96, REPLAY_SPEED = 0.4, REC_MAX = 700;
+const RW = 1280, RH = 720, REC_FPS = 30, REC_BPS = 5000000;      // recorded video: 1280x720 HD
+const CX = W / 2, CY = H / 2, NEAR = 6, TAU = Math.PI * 2;
+const COURT_Z = 210, WALL_Z = 760, WALL_X0 = -520, WALL_X1 = W + 520, WALL_H = 470;
+const ease = t => { t = clamp(t, 0, 1); return t * t * (3 - 2 * t); };
+
+// ------------------------------------------------------------ 3D camera
+const mkCam = (x, y, z, yaw, pitch, focal) => ({ x, y, z, yaw, pitch, focal });
+function lookAt(x, y, z, tx, ty, tz, focal) {
+  const dx = tx - x, dz = tz - z, dh = Math.hypot(dx, dz) || 1e-6;
+  return mkCam(x, y, z, Math.atan2(dz, dx), Math.atan2(y - ty, dh), focal);
+}
+const angDiff = (a, b) => { let d = (b - a) % TAU; if (d > Math.PI) d -= TAU; if (d < -Math.PI) d += TAU; return d; };
+function camLerp(a, b, k) {
+  return { x: a.x + (b.x - a.x) * k, y: a.y + (b.y - a.y) * k, z: a.z + (b.z - a.z) * k,
+           yaw: a.yaw + angDiff(a.yaw, b.yaw) * k, pitch: a.pitch + (b.pitch - a.pitch) * k,
+           focal: a.focal + (b.focal - a.focal) * k };
+}
+function prep(c) { c.cy = Math.cos(c.yaw); c.sy = Math.sin(c.yaw); c.cp = Math.cos(c.pitch); c.sp = Math.sin(c.pitch); return c; }
+function toCam(c, X, Y, Z) {                       // -> [depth, right, up]
+  const dx = X - c.x, dy = Y - c.y, dz = Z - c.z;
+  const a = dx * c.cy + dz * c.sy, lat = -dx * c.sy + dz * c.cy;
+  return [a * c.cp - dy * c.sp, lat, a * c.sp + dy * c.cp];
+}
+const scr = (c, v) => { const s = c.focal / v[0]; return [CX + v[1] * s, CY - v[2] * s, s]; };
+function P(c, X, Y, Z) { const v = toCam(c, X, Y, Z); return v[0] < NEAR ? null : scr(c, v); }
+
+// the three game cameras (Y is height above the floor, Z is sideways)
+function presetFor(view, S) {
+  const hx = S.p[0].x;
+  if (view === "real") return lookAt(hx - 235, 205, -110, hx + 520, 55, 0, 760);   // behind your shoulder
+  if (view === "top")  return lookAt(-470, 660, 0, 600, -40, 0, 880);              // high, behind your baseline
+  return lookAt(730, 216, 1200, 640, 216, 0, 1000);                                // from the side
+}
+
+// ------------------------------------------------------------ 3D drawing helpers
+function clipPoly(c, pts) {
+  const v = pts.map(p => toCam(c, p[0], p[1], p[2])), out = [];
+  for (let i = 0; i < v.length; i++) {
+    const a = v[i], b = v[(i + 1) % v.length], ai = a[0] >= NEAR, bi = b[0] >= NEAR;
+    if (ai) out.push(a);
+    if (ai !== bi) { const t = (NEAR - a[0]) / (b[0] - a[0]); out.push([NEAR, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]); }
+  }
+  return out.length >= 3 ? out.map(q => scr(c, q)) : null;
+}
+function fillPoly(c, pts, color) { const s = clipPoly(c, pts); if (s) canvas.polygon(color, s); }
+function line3(c, A, B, color, w) {
+  let a = toCam(c, A[0], A[1], A[2]), b = toCam(c, B[0], B[1], B[2]);
+  if (a[0] < NEAR && b[0] < NEAR) return;
+  const cut = (p, q) => { const t = (NEAR - p[0]) / (q[0] - p[0]); return [NEAR, p[1] + (q[1] - p[1]) * t, p[2] + (q[2] - p[2]) * t]; };
+  if (a[0] < NEAR) a = cut(a, b); else if (b[0] < NEAR) b = cut(b, a);
+  const pa = scr(c, a), pb = scr(c, b);
+  canvas.line(color, pa, pb, Math.max(1, w * (pa[2] + pb[2]) / 2));
+}
+function ell3(c, C, A, B, fill, stroke, lw = 2) {
+  const pts = [];
+  for (let i = 0; i < 20; i++) {
+    const t = i / 20 * TAU, ca = Math.cos(t), sa = Math.sin(t);
+    pts.push([C[0] + A[0] * ca + B[0] * sa, C[1] + A[1] * ca + B[1] * sa, C[2] + A[2] * ca + B[2] * sa]);
+  }
+  const s = clipPoly(c, pts); if (!s) return;
+  if (fill) canvas.polygon(fill, s);
+  if (stroke) canvas.polygon(stroke, s, Math.max(1, lw * s[0][2]));
+}
+function limb3(c, A, B, w, col) {
+  const a = P(c, A[0], A[1], A[2]), b = P(c, B[0], B[1], B[2]); if (!a || !b) return;
+  canvas.limb(col, a, b, Math.max(1, w * (a[2] + b[2]) / 2));
+}
+function ball3(c, A, r, col) {
+  const a = P(c, A[0], A[1], A[2]); if (!a) return null;
+  canvas.circle(col, a[0], a[1], Math.max(0.8, r * a[2])); return a;
+}
+
+function drawRoom(c) {
+  const g = canvas.ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, rgb(10, 16, 30)); g.addColorStop(1, rgb(30, 50, 86));
+  const [l, t, r, b] = canvas.edges();
+  canvas.rect(g, l, t, r - l, b - t);
+  const wall = (x0, z0, x1, z1, base) => {
+    fillPoly(c, [[x0, 0, z0], [x1, 0, z1], [x1, WALL_H, z1], [x0, WALL_H, z0]], base);
+    fillPoly(c, [[x0, 0, z0], [x1, 0, z1], [x1, 46, z1], [x0, 46, z0]], rgb(36, 106, 226));
+  };
+  if (c.x < WALL_X1) wall(WALL_X1, -WALL_Z, WALL_X1, WALL_Z, rgb(22, 38, 70));
+  if (c.x > WALL_X0) wall(WALL_X0, -WALL_Z, WALL_X0, WALL_Z, rgb(22, 38, 70));
+  if (c.z > -WALL_Z) wall(WALL_X0, -WALL_Z, WALL_X1, -WALL_Z, rgb(26, 44, 80));
+  if (c.z < WALL_Z) wall(WALL_X0, WALL_Z, WALL_X1, WALL_Z, rgb(26, 44, 80));
+  const cz = COURT_Z, bl = BACK_LINE, br = W - BACK_LINE;
+  fillPoly(c, [[WALL_X0, 0, -WALL_Z], [WALL_X1, 0, -WALL_Z], [WALL_X1, 0, WALL_Z], [WALL_X0, 0, WALL_Z]], rgb(150, 84, 48));
+  fillPoly(c, [[bl, 0, -cz], [br, 0, -cz], [br, 0, cz], [bl, 0, cz]], rgb(24, 150, 104));
+  fillPoly(c, [[NET_X - SHORT_LINE, 0, -cz], [NET_X + SHORT_LINE, 0, -cz], [NET_X + SHORT_LINE, 0, cz], [NET_X - SHORT_LINE, 0, cz]], rgb(16, 112, 80));
+  const L = (a, b2) => line3(c, a, b2, WHITE, 4);
+  L([bl, 0, -cz], [br, 0, -cz]); L([bl, 0, cz], [br, 0, cz]); L([bl, 0, -cz], [bl, 0, cz]); L([br, 0, -cz], [br, 0, cz]);
+  for (const sx of [NET_X - SHORT_LINE, NET_X + SHORT_LINE]) L([sx, 0, -cz], [sx, 0, cz]);
+  L([NET_X - SHORT_LINE, 0, 0], [bl, 0, 0]); L([NET_X + SHORT_LINE, 0, 0], [br, 0, 0]);
+}
+
+function drawNet(c) {
+  const T = 165, ZZ = 235, X = NET_X;
+  fillPoly(c, [[X, 0, -ZZ], [X, T, -ZZ], [X, T, ZZ], [X, 0, ZZ]], rgb(10, 16, 30, 150));
+  const mesh = rgb(150, 170, 205, 170);
+  for (let h = 12; h < T - 12; h += 15) line3(c, [X, h, -ZZ], [X, h, ZZ], mesh, 0.8);
+  for (let z = -ZZ + 20; z < ZZ; z += 20) line3(c, [X, 0, z], [X, T - 14, z], mesh, 0.8);
+  fillPoly(c, [[X, T - 14, -ZZ], [X, T, -ZZ], [X, T, ZZ], [X, T - 14, ZZ]], WHITE);
+  for (const z of [-ZZ, ZZ]) line3(c, [X, 0, z], [X, T + 10, z], rgb(226, 232, 242), 7);
+}
+
+function drawFigure(c, pl, sn) {
+  const d = pl.dir, x = sn.x, h = GROUND - sn.y;
+  const col = rgb(...pl.color), skin = rgb(236, 188, 148), skinB = rgb(196, 148, 114);
+  const sw = Math.sin(sn.stride) * 12;
+  for (const side of [-1, 1]) {                                   // legs
+    const z = side * 9, cs = side < 0 ? skinB : skin; let foot, knee;
+    if (sn.onGround) { foot = [x + side * 13 + side * sw, h + 4, z]; knee = [(x + foot[0]) / 2 + d * 5, h + 18, z]; }
+    else { foot = [x + side * 12 - d * 10, h + 12, z]; knee = [x + side * 10 + d * 8, h + 22, z]; }
+    limb3(c, [x, h + 34, z], knee, 8, cs); limb3(c, knee, foot, 7, cs);
+    limb3(c, [foot[0] - d * 3, foot[1], z], [foot[0] + d * 8, foot[1], z], 7, WHITE);
+  }
+  limb3(c, [x, h + 56, -12], [x - d * 20, h + 40 + (sn.onGround ? 0 : 8), -12], 6, skinB);   // back arm
+  limb3(c, [x, h + 30, 0], [x, h + 40, 0], 26, rgb(226, 232, 244));                          // shorts
+  limb3(c, [x, h + 42, 0], [x, h + 60, 0], 28, col);                                         // shirt
+  const toCamV = Math.hypot(c.x - x, c.z, c.y - h - 80) || 1;
+  const front = d * (c.x - x) / toCamV > -0.25;                    // is the face turned to the camera?
+  ball3(c, [x, h + 78, 0], 12.5, rgb(38, 26, 20));
+  if (front) { ball3(c, [x + d * 2.5, h + 77, 0], 10.5, skin); ball3(c, [x + d * 8, h + 79, 0], 1.8, INK); }
+  const a = racketAngle(sn.swing), ca = d * Math.cos(a), sa = Math.sin(a);       // racket arm
+  const Z = 12, hand = [x + ca * 31, h + 56 - sa * 31, Z];
+  const elbow = [x + ca * 17 - sa * d * 4, h + 56 - (sa * 17 + 4), Z];
+  const head = [x + ca * ARM, h + 56 - sa * ARM, Z], grip = [x + ca * (ARM - 15), h + 56 - sa * (ARM - 15), Z];
+  limb3(c, [x, h + 56, Z], elbow, 7, skin); limb3(c, elbow, hand, 6, skin);
+  limb3(c, hand, grip, 4, rgb(40, 40, 48));
+  if (sn.swing > 0) for (const [back, shade] of [[6, 60], [3, 110]]) {          // swing blur
+    const pa = racketAngle(Math.min(SWING_FRAMES, sn.swing + back));
+    ell3(c, [x + d * Math.cos(pa) * ARM, h + 56 - Math.sin(pa) * ARM, Z], [10, 0, 0], [0, 0, 10], null, rgb(255, 255, 255, shade), 2);
+  }
+  let gx = head[0] - grip[0], gy = head[1] - grip[1]; const gl = Math.hypot(gx, gy) || 1; gx = gx / gl * 14; gy = gy / gl * 14;
+  ell3(c, head, [gx, gy, 0], [0, 0, 14], rgb(190, 215, 230), col, 3);
+  const st = rgb(120, 145, 170);
+  line3(c, [head[0] - gx * .8, head[1] - gy * .8, Z], [head[0] + gx * .8, head[1] + gy * .8, Z], st, 1);
+  line3(c, [head[0], head[1], Z - 11], [head[0], head[1], Z + 11], st, 1);
+  const tag = P(c, x, h + 112, 0);                                  // name tag
+  if (tag) {
+    const k = clamp(tag[2], 0.7, 1.25);
+    canvas.rect(rgb(10, 18, 38, 200), tag[0] - 27 * k, tag[1] - 11 * k, 54 * k, 22 * k, 10 * k);
+    canvas.text(pl.name, 15 * k, tag[0], tag[1] + 1, d === 1 ? GOLD : WHITE);
+  }
+}
+
+function drawShuttle(c, S) {
+  const sh = S.s, X = sh.x, Y = GROUND - sh.y, tr = S.trail || [];
+  for (let i = 0; i < tr.length; i++) {
+    const p = P(c, tr[i][0], GROUND - tr[i][1], 0);
+    if (p) canvas.circle(rgb(120, 196, 255), p[0], p[1], (0.5 + 3.5 * i / Math.max(tr.length, 1)) * p[2]);
+  }
+  const tip = P(c, X, Y, 0); if (!tip) return;
+  const sp = Math.hypot(sh.vx, sh.vy); let hx = 0, hy = -1;
+  if (sp >= 0.5) { hx = sh.vx / sp; hy = -sh.vy / sp; }
+  const T = [X - hx * 26, Y - hy * 26, 0];
+  const tri = o => {
+    const a = P(c, T[0] + o[0], T[1] + o[1], T[2] + o[2]), b = P(c, T[0] - o[0], T[1] - o[1], T[2] - o[2]);
+    if (!a || !b) return;
+    canvas.polygon(rgb(252, 252, 252), [tip, a, b]);
+    canvas.line(rgb(170, 180, 200), tip, a, 1); canvas.line(rgb(170, 180, 200), tip, b, 1);
+    canvas.polygon(rgb(120, 130, 150), [tip, a, b], 1);
+  };
+  tri([-hy * 13, hx * 13, 0]); tri([0, 0, 13]);
+  canvas.circle(rgb(255, 214, 40), tip[0], tip[1], 7.5 * tip[2]);
+  canvas.circle(rgb(232, 84, 30), tip[0], tip[1], 4 * tip[2]);
+}
+
+function drawLand(c, land) {
+  const lx = land[0], ok = land[1], col = ok ? rgb(80, 255, 120) : rgb(255, 60, 60);
+  ell3(c, [lx, 1, 0], [22, 0, 0], [0, 0, 13], null, col, 3);
+  const p = P(c, lx, 0, 0); if (!p) return;
+  const k = clamp(p[2], 0.7, 1.3);
+  canvas.rect(col, p[0] - 28 * k, p[1] + 12 * k, 56 * k, 28 * k, 14 * k);
+  canvas.text(ok ? "IN" : "OUT", 18 * k, p[0], p[1] + 26 * k, INK);
+}
+
+function drawScene(cam, S, M) {
+  prep(cam); drawRoom(cam);
+  const shadow = (x, r, a) => ell3(cam, [x, 0.4, 0], [r, 0, 0], [0, 0, r * 0.55], rgb(0, 0, 0, a));
+  S.p.forEach(p => shadow(p.x, 30 * clamp(1 - (GROUND - p.y) / 300, 0.4, 1), 90));
+  const hh = clamp((GROUND - S.s.y) / 500, 0, 1); shadow(S.s.x, 15 - 9 * hh, 150 - 80 * hh);
+  const dep = (x, y) => toCam(cam, x, y, 0)[0], L = [];
+  L.push([dep(NET_X, 80), () => drawNet(cam)]);
+  S.p.forEach((p, i) => L.push([dep(p.x, 50), () => drawFigure(cam, M.players[i], p)]));
+  L.push([dep(S.s.x, GROUND - S.s.y), () => drawShuttle(cam, S)]);
+  L.sort((a, b) => b[0] - a[0]);
+  for (const [d, fn] of L) if (d > NEAR) fn();
+  if (S.land) drawLand(cam, S.land);
+}
+
+// ------------------------------------------------------------ snapshots (for live drawing and replays)
+function snapOf(m) {
+  const sh = m.shuttle;
+  return { p: m.players.map(p => ({ x: p.x, y: p.y, swing: p.swing, stride: p.stride, onGround: p.onGround })),
+           s: { x: sh.x, y: sh.y, vx: sh.vx, vy: sh.vy }, land: m.land };
+}
+function liveSnap(m) { const S = snapOf(m); S.trail = m.shuttle.trail; return S; }
+function frameAt(frames, idx) {
+  const i = clamp(Math.floor(idx), 0, frames.length - 1), j = Math.min(frames.length - 1, i + 1), f = idx - Math.floor(idx);
+  const a = frames[i], b = frames[j], L = (p, q) => p + (q - p) * f, trail = [];
+  for (let k = Math.max(0, i - 12); k <= i; k++) trail.push([frames[k].s.x, frames[k].s.y]);
+  return { p: [0, 1].map(n => ({ x: L(a.p[n].x, b.p[n].x), y: L(a.p[n].y, b.p[n].y), swing: a.p[n].swing,
+                                 stride: a.p[n].stride, onGround: a.p[n].onGround })),
+           s: { x: L(a.s.x, b.s.x), y: L(a.s.y, b.s.y), vx: a.s.vx, vy: a.s.vy }, trail, land: b.land || a.land };
+}
+
+// ------------------------------------------------------------ video recording
+let recOn = false;
+function pickMime() {
+  const list = ["video/mp4;codecs=avc1.640028,mp4a.40.2", "video/mp4", "video/webm;codecs=vp9,opus", "video/webm;codecs=vp8,opus", "video/webm"];
+  return list.find(t => MediaRecorder.isTypeSupported(t)) || "";
+}
+function startRec(a, n) {
+  if (!a.cfg.record || typeof MediaRecorder === "undefined" || !HTMLCanvasElement.prototype.captureStream) return null;
+  const mime = pickMime();
+  const s = { n, mime, ext: mime.includes("mp4") ? "mp4" : "webm", layers: {}, blobs: {}, status: "recording", summary: "" };
+  const audio = a.sfx.recDest ? a.sfx.recDest.stream.getAudioTracks() : [];
+  try {
+    for (const k of ["hud", "clean"]) {
+      const cv = document.createElement("canvas"); cv.width = RW; cv.height = RH;
+      const ctx = cv.getContext("2d", { alpha: false }); ctx.fillStyle = "#080c16"; ctx.fillRect(0, 0, RW, RH);
+      const ms = new MediaStream([...cv.captureStream(REC_FPS).getVideoTracks(), ...audio]);
+      const opts = { videoBitsPerSecond: REC_BPS, audioBitsPerSecond: 128000 }; if (mime) opts.mimeType = mime;
+      const mr = new MediaRecorder(ms, opts), L = { cv, ctx, mr, chunks: [] };
+      mr.ondataavailable = e => { if (e.data && e.data.size) L.chunks.push(e.data); };
+      mr.start(1000); s.layers[k] = L;
+    }
+  } catch (err) { console.warn("Recording is off:", err); return null; }
+  return s;
+}
+function grab(stage) {
+  const s = app.recSess, L = s && s.layers[stage];
+  if (!L || L.mr.state !== "recording") return;
+  L.ctx.drawImage(canvas.el, Math.floor(canvas.ox), Math.floor(canvas.oy), Math.floor(W * canvas.s), Math.floor(H * canvas.s), 0, 0, RW, RH);
+}
+function setRecActive(s, on) {
+  for (const L of Object.values(s.layers)) {
+    try { if (on && L.mr.state === "paused") L.mr.resume(); else if (!on && L.mr.state === "recording") L.mr.pause(); } catch (e) {}
+  }
+}
+function finishRec(a, complete) {
+  const s = a.recSess, m = a.match; if (!s) return;
+  a.recSess = null; s.status = "saving";
+  s.summary = `${m.games[0]}-${m.games[1]} games${complete ? "" : " (unfinished)"}`;
+  Promise.all(["hud", "clean"].map(k => new Promise(res => {
+    const L = s.layers[k];
+    L.mr.onstop = () => { s.blobs[k] = new Blob(L.chunks, { type: s.mime || "video/webm" }); res(); };
+    try { L.mr.stop(); } catch (e) { res(); }
+  }))).then(() => { s.status = "ready"; });
+}
+function saveRec(r, style) {
+  const b = r.blobs[style]; if (!b || !b.size) return false;
+  const url = URL.createObjectURL(b), el = document.createElement("a");
+  el.href = url; el.download = `badminton-match-${r.n}-${style === "hud" ? "with-hud" : "clean"}.${r.ext}`;
+  document.body.appendChild(el); el.click(); el.remove(); setTimeout(() => URL.revokeObjectURL(url), 60000);
+  return true;
+}
+
+// ------------------------------------------------------------ sounds
+const _sb = window.soundBank;
+window.soundBank = () => {
+  const bank = _sb(), dur = 7, pulses = [];
+  for (let k = 0; k < 9; k++) pulses.push(at(k * 0.78, tone(58, 0.32, 0.22, 12, 40)));
+  bank.replayBg = [mix(tone(130.8, dur, 0.10, 0.12, null, 1.6), tone(196, dur, 0.07, 0.12, null, 1.8),
+                       tone(261.6, dur, 0.07, 0.1, null, 1.4), tone(329.6, dur, 0.05, 0.1, null, 2),
+                       tone(392, dur, 0.04, 0.1, null, 2.2), hiss(dur, 0.07, 250, 2400, 0, true), ...pulses)];
+  bank.whoosh = [mix(hiss(0.6, 0.55, 300, 5000, 0, true), tone(200, 0.6, 0.12, 2.5, 700))];
+  bank.impact = [mix(tone(90, 0.6, 0.7, 7, 35), hiss(0.25, 0.7, 150, 3000, 14), tone(1200, 0.1, 0.2, 40))];
+  return bank;
+};
+const _unlock = Sfx.prototype.unlock;
+Sfx.prototype.unlock = function () {
+  _unlock.call(this);
+  if (this.audio && !this.recDest && this.audio.cr9yMnTm4NSzvG9rrwjM2ec8xZgh1cafXH8) this.recDest = this.audio.cr9yMnTm4NSzvG9rrwjM2ec8xZgh1cafXH8();
+};
+const VOL = { replayBg: 0.55, whoosh: 0.6, impact: 0.9 };
+Sfx.prototype.play = function (name) {                      // same as before + goes into the recorded video
+  if (!this.enabled || !this.sounds[name] || !this.audio) return null;
+  const src = this.audio.createBufferSource(); src.buffer = choice(this.sounds[name]);
+  const g = this.audio.createGain(); g.gain.value = VOL[name] || 1;
+  src.connect(g); g.connect(this.audio.destination); if (this.recDest) g.connect(this.recDest);
+  src._g = g; src.start(); return src;
+};
+function stopBg(rp) {
+  const s = rp && rp.bg; if (!s) return;
+  try { const ac = app.sfx.audio; if (s._g) s._g.gain.setTargetAtTime(0, ac.currentTime, 0.2); s.stop(ac.currentTime + 0.8); } catch (e) {}
+}
+
+// ------------------------------------------------------------ Match: recording of every rally + new HUD
+const _startServe = Match.prototype.startServe;
+Match.prototype.startServe = function () {
+  _startServe.call(this);
+  this.rec = []; this.recBase = 0; this.lastHit = null; this.replayed = false; this.endTicks = 0;
+};
+const _afterHit = Match.prototype.afterHit;
+Match.prototype.afterHit = function (p, kind) {
+  _afterHit.call(this, p, kind);
+  this.lastHit = { kind, who: this.players.indexOf(p), abs: this.recBase + this.rec.length };
+};
+const _mUpdate = Match.prototype.update;
+Match.prototype.update = function (cmd) {
+  const was = this.state;
+  _mUpdate.call(this, cmd);
+  if (was === "serve" || was === "play") {
+    this.rec.push(snapOf(this));
+    if (this.rec.length > REC_MAX) { this.rec.shift(); this.recBase++; }
+  } else this.endTicks += 1;
+};
+Match.prototype.drawHud2 = function () {                    // scoreboard etc. (no keyboard hints, no land marker)
+  const c = canvas; this.drawScoreboard();
+  const gp = this.gamePointText();
+  if (gp && this.state !== "matchover") { c.rect(rgb(190, 36, 48), NET_X - 125, 92, 250, 28, 14); c.text(gp, 16, NET_X, 107); }
+  let banner = "";
+  if (this.msg && this.state !== "matchover") banner = this.msg;
+  else if (this.state === "serve") banner = this.server === 0 ? (touchMode ? "Tap HIT to serve" : "Press SPACE to serve") : "AI is serving...";
+  if (banner) { c.rect(PANEL, NET_X - 240, 130, 480, 38, 19); c.text(banner, 19, NET_X, 150, GOLD); }
+  c.text(`RALLY  ${this.rally}`, 20, 20, 24, GOLD, "left");
+  c.text(`${KIND_LABEL[this.lastKind] || "-"}   ${this.lastSpeed} km/h`, 14, 20, 50, MUTED, "left");
+  c.text(`AI: ${this.level.name.toUpperCase()}`, 20, W - 20, 24, GOLD, "right");
+};
+
+function render(S, cam, M, opt) {
+  drawScene(cam, S, M);
+  const rec = recOn && app.recSess;
+  if (rec) grab("clean");                                   // video without any HUD
+  M.drawHud2(); M.drawOverlay();
+  if (opt.badge) {
+    canvas.rect(rgb(190, 36, 48, 235), 20, 76, 330, 34, 17); canvas.circle(WHITE, 40, 93, 6);
+    canvas.text(opt.badge, 16, 56, 93, WHITE, "left");
+  }
+  if (rec) grab("hud");                                     // video with scoreboard
+  if (!touchMode && !opt.badge) {
+    canvas.text("P pause  •  F11 full screen  •  1 2 3 / V camera", 14, W - 20, 50, MUTED, "right");
+    if (opt.live) { canvas.rect(rgb(8, 12, 22, 175), 0, 666, W, 54); M.drawShotChips(); }
+  }
+  if (opt.skip) canvas.text(touchMode ? "Tap to skip" : "Tap or press SPACE to skip", 16, NET_X, 700, MUTED);
+}
+Match.prototype.draw = function () {
+  const S = liveSnap(this);
+  if (!app.camCur) app.camCur = presetFor(app.view, S);
+  render(S, app.camCur, this, { live: true });
+};
+
+// ------------------------------------------------------------ replays
+function startReplay(a) {
+  const m = a.match, n = m.rec.length, S0 = liveSnap(m);
+  const rp = { t: 0, seg: 0, idx: 0, hold: 0, S: S0, label: "", cam: a.camCur ? Object.assign({}, a.camCur) : presetFor(a.view, S0) };
+  const lh = m.lastHit, hl = lh ? lh.abs - m.recBase : -1;
+  if (lh && lh.kind === "smash" && hl >= 0 && hl < n && hl > n - 120) {      // decisive jump smash -> cinematic
+    const s0 = Math.max(0, hl - 45), e = Math.min(n, hl + 110);
+    rp.type = "cine"; rp.frames = m.rec.slice(s0, e); rp.hf = hl - s0; rp.who = lh.who; rp.label = "JUMP SMASH  •  REPLAY";
+  } else { rp.type = "normal"; rp.frames = m.rec.slice(-REPLAY_FRAMES); }
+  rp.bg = a.sfx.play("replayBg"); if (rp.bg) rp.bg.loop = true;
+  a.sfx.play("whoosh"); a.clearPad(); a.rp = rp; a.scene = "replay";
+}
+function endReplay(a) {
+  stopBg(a.rp); a.match.replayed = true;
+  if (a.rp) a.camCur = a.rp.cam;
+  a.rp = null; a.scene = "playing";
+}
+function replayTick(a) {
+  const rp = a.rp, m = a.match; if (!rp) { a.scene = "playing"; return; }
+  rp.t++;
+  if (rp.type === "normal") {
+    if (rp.t >= Math.ceil(rp.frames.length / REPLAY_SPEED) + 30) {
+      rp.seg++; rp.t = 0;
+      if (rp.seg >= VIEWS.length) return endReplay(a);
+      a.sfx.play("whoosh");
+    }
+    rp.idx = Math.min(rp.frames.length - 1, rp.t * REPLAY_SPEED);
+    rp.S = frameAt(rp.frames, rp.idx);
+    const view = VIEWS[rp.seg];
+    rp.cam = camLerp(rp.cam, presetFor(view, rp.S), 0.1);
+    rp.label = `${view.toUpperCase()} VIEW  •  SLOW MOTION`;
+    return;
+  }
+  const P1 = 70, P2 = 130, P3 = 150, t = rp.t, hf = rp.hf;       // cinematic: zoom in, orbit (frozen), ease back
+  let spd;
+  if (t <= P1) spd = Math.max(0, hf - 3) / P1;
+  else if (t <= P1 + P2) spd = 3 / P2;
+  else spd = 0.04 + 0.96 * ease((t - P1 - P2) / P3);
+  rp.idx = Math.min(rp.frames.length - 1, rp.idx + spd);
+  const S = rp.S = frameAt(rp.frames, rp.idx), base = presetFor(a.view, S);
+  const pl = m.players[rp.who], d = pl.dir, hx = S.p[rp.who].x, hy = GROUND - S.p[rp.who].y + 76;
+  const close = (ang, R, f) => lookAt(hx + d * R * Math.cos(ang), hy + 6, Math.sin(ang) * R, hx, hy, 0, f);
+  if (t <= P1) rp.cam = camLerp(base, close(0.45, 220, 760), ease(t / P1));
+  else if (t <= P1 + P2) { const u = (t - P1) / P2; rp.cam = close(0.45 + u * 5.3, 220 - 115 * u, 760 + 60 * u); }
+  else rp.cam = camLerp(close(5.75, 105, 820), base, ease((t - P1 - P2) / P3));
+  if (t === P1 - 15) a.sfx.play("whoosh");
+  if (t === P1 + P2) a.sfx.play("impact");
+  if (rp.idx >= rp.frames.length - 1 && t > P1 + P2 + P3 && ++rp.hold > 40) endReplay(a);
+}
+
+// ------------------------------------------------------------ App hooks
+const _update = App.prototype.update;
+App.prototype.update = function () {
+  if (this.scene === "replay") { replayTick(this); return; }
+  _update.call(this);
+  const m = this.match; if (!m) return;
+  if (this.scene === "playing" || this.scene === "paused") {
+    const t = presetFor(this.view, snapOf(m)); this.camCur = this.camCur ? camLerp(this.camCur, t, 0.12) : t;
+  }
+  const s = this.recSess;
+  if (s) {
+    recOn = (this.scene === "playing" && m.state !== "matchover") || this.scene === "replay";
+    setRecActive(s, recOn);
+    if (this.scene === "playing" && m.state === "matchover" && m.replayed) finishRec(this, true);
+    else if (!["playing", "paused", "replay", "videos"].includes(this.scene)) finishRec(this, false);
+  }
+  if (this.scene === "playing" && m.state !== "serve" && m.state !== "play" && !m.replayed && m.endTicks >= 40) {
+    if (this.cfg.replay && m.rec.length > 20) startReplay(this); else m.replayed = true;
+  }
+};
+const _startMatch = App.prototype.startMatch;
+App.prototype.startMatch = function () {
+  if (this.recSess) finishRec(this, false);
+  _startMatch.call(this);
+  this.recN += 1; this.camCur = null; this.rp = null; recOn = false;
+  this.recSess = startRec(this, this.recN); if (this.recSess) this.recs.push(this.recSess);
+};
+App.prototype.setView = function (v) { if (VIEWS.includes(v) && v !== this.view) { this.view = v; this.sfx.play("move"); } };
+const _keyDown = App.prototype.keyDown;
+App.prototype.keyDown = function (code) {
+  if (this.scene === "replay") { endReplay(this); return; }
+  if (this.scene === "videos" && code === "Escape") { this.scene = this.videoBack || "menu"; return; }
+  if (this.scene === "playing" || this.scene === "paused") {
+    const i = { Digit1: 0, Digit2: 1, Digit3: 2, Numpad1: 0, Numpad2: 1, Numpad3: 2 }[code];
+    if (i !== undefined) { this.setView(VIEWS[i]); return; }
+    if (code === "KeyV") { this.setView(VIEWS[(VIEWS.indexOf(this.view) + 1) % 3]); return; }
+  }
+  return _keyDown.call(this, code);
+};
+const _mouseDown = App.prototype.mouseDown;
+App.prototype.mouseDown = function (x, y) { if (this.scene === "replay") { endReplay(this); return; } return _mouseDown.call(this, x, y); };
+const _activeMenu = App.prototype.activeMenu;
+App.prototype.activeMenu = function () { return this.scene === "videos" ? this.videoMenu : _activeMenu.call(this); };
+const _draw = App.prototype.draw;
+App.prototype.draw = function () {
+  if (this.scene === "replay" && this.rp) {
+    canvas.resize(); canvas.clear();
+    render(this.rp.S, this.rp.cam, this.match, { badge: this.rp.label, skip: true }); return;
+  }
+  if (this.scene === "videos") {
+    canvas.resize(); canvas.clear(); drawArena(); canvas.veil(185);
+    canvas.text("MATCH VIDEOS", 52, NET_X, 66, GOLD);
+    canvas.text(this.recs.length ? "Pick a match to download (HD video, replays included)" : "No match recorded yet. Play a match first.", 18, NET_X, 116, MUTED);
+    this.videoMenu.draw(146, NET_X);
+    canvas.text("Saved to your Downloads folder  •  ALL = one separate file per match", 15, NET_X, 700, MUTED);
+    return;
+  }
+  _draw.call(this);
+};
+App.prototype.openVideos = function (back) {
+  this.videoBack = back;
+  const list = this.recs.slice(-6), style = () => (this.cfg.vidHud ? "hud" : "clean");
+  const items = [button(() => `Video:  < ${this.cfg.vidHud ? "With HUD" : "Clean (no HUD)"} >`, () => { this.cfg.vidHud = !this.cfg.vidHud; }, true)];
+  for (const r of list) items.push(button(() => `Match ${r.n}  •  ${r.summary || "..."}${r.status === "ready" ? "" : "  (wait)"}`, () => { if (r.status === "ready") saveRec(r, style()); }));
+  if (list.length > 1) items.push(button("Download ALL matches", () => {
+    list.filter(r => r.status === "ready").forEach((r, i) => setTimeout(() => saveRec(r, style()), i * 800));
+  }));
+  items.push(button("Back", () => { this.scene = this.videoBack || "menu"; }));
+  this.videoMenu = new Menu(items, this.sfx); this.scene = "videos";
+};
+
+// roomier menus (more buttons now): shrink the buttons only when they would not fit
+Menu.prototype.draw = function (top, cx) {
+  const c = canvas, n = this.buttons.length, bw = 420, gap = touchMode ? 10 : 12;
+  let bh = touchMode ? 62 : 50;
+  const avail = 704 - top; if (n * bh + (n - 1) * gap > avail) bh = Math.max(34, (avail - (n - 1) * gap) / n);
+  this.rects = [];
+  this.buttons.forEach((b, i) => {
+    const x = cx - bw / 2, y = top + i * (bh + gap), sel = i === this.sel;
+    this.rects.push([x, y, bw, bh]);
+    c.rect(rgb(0, 0, 0, 90), x + 3, y + 5, bw, bh, 14);
+    c.rect(sel ? rgb(36, 106, 226) : rgb(17, 29, 60), x, y, bw, bh, 14);
+    c.rect(sel ? GOLD : rgb(70, 92, 148), x, y, bw, bh, 14, 2);
+    c.text(typeof b.label === "function" ? b.label() : b.label, 22, cx, y + bh / 2 + 1);
+  });
+};
+
+// ------------------------------------------------------------ init (state, menus, view buttons)
+Object.assign(app, { view: "side", camCur: null, rp: null, recs: [], recN: 0, recSess: null });
+Object.assign(app.cfg, { replay: true, record: true, vidHud: true });
+const sm = app.settingsMenu.buttons;
+sm.splice(sm.length - 1, 0,
+  button(() => `Replays:  < ${app.cfg.replay ? "ON" : "OFF"} >`, () => { app.cfg.replay = !app.cfg.replay; }, true),
+  button(() => `Record videos:  < ${app.cfg.record ? "ON" : "OFF"} >`, () => { app.cfg.record = !app.cfg.record; }, true));
+app.mainMenu.buttons.splice(4, 0, button("Match Videos (Download)", () => app.openVideos("menu")));
+app.overMenu.buttons.splice(1, 0, button("Download Match Videos", () => app.openVideos("playing")));
+if (typeof HELP_LINES !== "undefined") HELP_LINES[4][0] = "P or ESC: pause    F11 or F: full screen    1 / 2 / 3 or V: Real / Top / Side camera";
+if (typeof TOUCH_HELP_LINES !== "undefined") TOUCH_HELP_LINES[4][0] = "PAUSE button: pause    REAL / TOP / SIDE buttons: change camera";
+
+const css = document.createElement("style");
+css.textContent = `#views{position:fixed;z-index:3;display:flex;gap:6px}
+#views button{flex:1;border:2px solid #ffcc40;border-radius:10px;background:rgba(17,29,60,.92);font-size:inherit}
+#views button.on{background:#ffcc40;color:#0c1222}`;
+document.head.appendChild(css);
+const vbox = document.createElement("div");
+vbox.id = "views"; vbox.hidden = true;
+vbox.innerHTML = VIEWS.map(v => `<button type="button" data-v="${v}">${v.toUpperCase()}</button>`).join("");
+document.body.appendChild(vbox);
+vbox.addEventListener("pointerdown", e => {
+  const b = e.target.closest("button"); if (!b) return;
+  e.preventDefault(); app.sfx.unlock(); app.setView(b.dataset.v);
+});
+const _sync = window.syncButtons;
+window.syncButtons = function () {
+  _sync();
+  const show = !!app.match && ((app.scene === "playing" && app.match.state !== "matchover") || app.scene === "paused");
+  vbox.hidden = !show; if (!show) return;
+  const k = canvas.s * canvas.el.clientWidth / canvas.el.width, ox = canvas.ox / canvas.s, oy = canvas.oy / canvas.s;
+  Object.assign(vbox.style, { left: `${(ox + 20) * k}px`, top: `${(oy + 78) * k}px`,
+    width: `${touchMode ? Math.max(190, 250 * k) : 250 * k}px`, height: `${touchMode ? Math.max(34, 40 * k) : 36 * k}px`,
+    fontSize: `${touchMode ? Math.max(13, 19 * k) : 16 * k}px` });
+  for (const b of vbox.children) b.classList.toggle("on", b.dataset.v === app.view);
+};
+})();
+</script>
 </body>
 </html>
