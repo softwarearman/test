@@ -740,19 +740,65 @@ class Shuttle {
     c.ellipse(rgb(0, 0, 0, Math.floor(150 - 80 * height)), this.x - wide / 2, GROUND + 4, wide, 8);
     const n = this.trail.length;
     for (let i = 0; i < n - 1; i++) {
-      c.circle(rgb(120, 196, 255), this.trail[i][0], this.trail[i][1], 0.5 + 3.5 * i / Math.max(n, 1));
+      c.circle(rgb(150, 205, 255, 150), this.trail[i][0], this.trail[i][1], 0.3 + 1.5 * i / Math.max(n, 1));
     }
     const ang = Math.hypot(this.vx, this.vy) < 0.5 ? Math.PI / 2 : Math.atan2(this.vy, this.vx);
-    const ux = Math.cos(ang), uy = Math.sin(ang);
-    const px = -uy, py = ux;
-    const bx = this.x - ux * 26, by = this.y - uy * 26;
-    const pts = [[this.x, this.y], [bx + px * 13, by + py * 13], [bx - px * 13, by - py * 13]];
-    c.polygon(rgb(252, 252, 252), pts);
-    for (const k of [-6, 0, 6]) c.line(rgb(170, 180, 200), [this.x, this.y], [bx + px * k, by + py * k], 1);
-    c.polygon(rgb(120, 130, 150), pts, 1);
-    c.circle(rgb(255, 214, 40), this.x, this.y, 7.5);
-    c.circle(rgb(232, 84, 30), this.x, this.y, 4);
+    paintShuttle(this.x, this.y, ang, 1);
   }
+}
+
+// realistic shuttlecock (like the reference photo): round cork, dark-red band, light-blue feather skirt
+// with jagged tips, grey feather shafts and two binding threads. (0,0) = nose, it flies towards angle "ang".
+// Real size: about 34 long and 26 wide at scale 1.
+function paintShuttle(x, y, ang, s) {
+  const g = canvas.ctx; g.save(); g.translate(x, y); g.rotate(ang); g.scale(s, s);
+  g.lineJoin = g.lineCap = "round";
+  const L = 34, R = 13, NECK = 5.5, X0 = -10.5;                 // length, skirt half-width, cork half-width, skirt start
+  const hw = px => NECK + (R - NECK) * Math.pow(clamp((X0 - px) / (L + X0), 0, 1), 0.85);  // skirt half-width at x
+
+  // feather skirt: jagged outline
+  const N = 7, pts = [[X0 + 1, -NECK]];
+  for (let i = 0; i <= N; i++) {
+    const t = -1 + 2 * i / N;
+    pts.push([-L + (i % 2 ? 0 : 0), t * R]);                    // tip of feather i
+    if (i < N) pts.push([-L + 3.2, (t + 1 / N) * R]);           // notch between two feathers
+  }
+  pts.push([X0 + 1, NECK]);
+  const sk = g.createLinearGradient(X0, 0, -L, 0);
+  sk.addColorStop(0, "#ffffff"); sk.addColorStop(0.55, "#eef4fa"); sk.addColorStop(1, "#cfe4f2");
+  g.beginPath(); pts.forEach((p, i) => i ? g.lineTo(p[0], p[1]) : g.moveTo(p[0], p[1])); g.closePath();
+  g.fillStyle = sk; g.fill();
+  g.strokeStyle = "rgba(140,160,186,.85)"; g.lineWidth = 0.6; g.stroke();
+
+  // feather shafts (grey edge + white centre)
+  for (let i = 0; i <= N; i++) {
+    const t = -1 + 2 * i / N;
+    g.beginPath(); g.moveTo(X0 + 1, t * NECK); g.lineTo(-L + 0.5, t * R);
+    g.strokeStyle = "rgba(150,164,186,.9)"; g.lineWidth = 1.5; g.stroke();
+    g.strokeStyle = "rgba(255,255,255,.95)"; g.lineWidth = 0.8; g.stroke();
+  }
+
+  // two binding threads
+  for (const px of [-18, -25]) {
+    const h = hw(px);
+    g.beginPath(); g.moveTo(px, -h); g.quadraticCurveTo(px - 2.5, 0, px, h);
+    g.strokeStyle = "rgba(120,132,156,.9)"; g.lineWidth = 2; g.stroke();
+    g.strokeStyle = "#f1f4f9"; g.lineWidth = 1; g.stroke();
+  }
+
+  // dark-red band
+  const band = g.createLinearGradient(0, -NECK, 0, NECK);
+  band.addColorStop(0, "#c0222c"); band.addColorStop(0.5, "#8a0f18"); band.addColorStop(1, "#5e0a11");
+  g.fillStyle = band; g.fillRect(-12.2, -NECK - 0.3, 3.6, NECK * 2 + 0.6);
+
+  // round cork nose (white, soft grey shading)
+  const cork = g.createRadialGradient(-3, -2, 0.5, -4, 0, 8);
+  cork.addColorStop(0, "#ffffff"); cork.addColorStop(0.65, "#e8e9ec"); cork.addColorStop(1, "#b9bcc4");
+  g.beginPath(); g.moveTo(-9, -NECK); g.lineTo(-5, -NECK);
+  g.arc(-5, 0, NECK, -Math.PI / 2, Math.PI / 2); g.lineTo(-9, NECK); g.closePath();
+  g.fillStyle = cork; g.fill();
+  g.strokeStyle = "rgba(110,116,130,.8)"; g.lineWidth = 0.6; g.stroke();
+  g.restore();
 }
 
 // ===================================================================== AI
@@ -2078,45 +2124,15 @@ function drawShuttle(c, S) {
   const sh = S.s, X = sh.x, Y = GROUND - sh.y, tr = S.trail || [];
   for (let i = 0; i < tr.length; i++) {
     const p = P(c, tr[i][0], GROUND - tr[i][1], tr[i][2]);
-    if (p) canvas.circle(rgb(120, 196, 255), p[0], p[1], (0.5 + 3.5 * i / Math.max(tr.length, 1)) * p[2]);
+    if (p) canvas.circle(rgb(150, 205, 255, 150), p[0], p[1], (0.3 + 1.5 * i / Math.max(tr.length, 1)) * Math.min(p[2], 1.6));
   }
   const Z = sh.z, tip = P(c, X, Y, Z); if (!tip) return;
   if (tip[2] > 3) c = Object.assign({}, c, { x: X - (X - c.x) * tip[2] / 3, y: Y - (Y - c.y) * tip[2] / 3, z: Z - (Z - c.z) * tip[2] / 3 });
   const sp = Math.hypot(sh.vx, sh.vy); let hx = 0, hy = -1;
   if (sp >= 0.5) { hx = sh.vx / sp; hy = -sh.vy / sp; }
-  const T = [X - hx * 26, Y - hy * 26, Z];
+  const T = [X - hx * 34, Y - hy * 34, Z];
   const nose = P(c, X, Y, Z), tail = P(c, T[0], T[1], T[2]); if (!nose || !tail) return;
-  paintShuttle(nose[0], nose[1], Math.atan2(nose[1] - tail[1], nose[0] - tail[0]), Math.min(nose[2], 2) * 1.2);
-}
-
-// goose-feather shuttle: cork nose at (x, y), flying towards angle "ang"
-function paintShuttle(x, y, ang, s) {
-  const g = canvas.ctx; g.save(); g.translate(x, y); g.rotate(ang); g.scale(s, s);
-  g.lineJoin = g.lineCap = "round";
-  g.shadowColor = "rgba(190,225,255,.8)"; g.shadowBlur = 9;
-  const feathers = [-3, 3, -2, 2, -1, 1, 0];                    // outer ones first, the middle one on top
-  for (const k of feathers) {
-    const ey = k * 5.2, ex = -33 + Math.abs(k) * 1.4;
-    g.beginPath(); g.moveTo(-7, k * 1.5 - 1);
-    g.quadraticCurveTo(ex + 12, ey - 4.6, ex + 2, ey - 3.6);
-    g.quadraticCurveTo(ex - 4, ey, ex + 2, ey + 3.6);
-    g.quadraticCurveTo(ex + 12, ey + 4.6, -7, k * 1.5 + 1); g.closePath();
-    g.fillStyle = Math.abs(k) % 2 ? "#e9eef6" : "#ffffff"; g.fill();
-    g.shadowBlur = 0; g.strokeStyle = "#8d9ab3"; g.lineWidth = 0.7; g.stroke();
-    g.beginPath(); g.moveTo(-7, k * 1.5); g.lineTo(ex + 1, ey); g.strokeStyle = "#b6a578"; g.lineWidth = 0.9; g.stroke();
-  }
-  for (const [px, half] of [[-14, 7.5], [-20, 11]]) {           // stitching threads
-    g.beginPath(); g.moveTo(px, -half); g.quadraticCurveTo(px + 3, 0, px, half);
-    g.strokeStyle = "#d9deea"; g.lineWidth = 1.8; g.stroke();
-    g.strokeStyle = "#7f8aa6"; g.lineWidth = 0.5; g.stroke();
-  }
-  const cork = g.createRadialGradient(0, -3, 1, -3, 0, 11);     // rounded cork with a coloured band
-  cork.addColorStop(0, "#ffffff"); cork.addColorStop(0.6, "#f3e3c2"); cork.addColorStop(1, "#b9925c");
-  g.beginPath(); g.moveTo(-8, -6.5); g.lineTo(-3, -6.5); g.arc(-3, 0, 6.5, -Math.PI / 2, Math.PI / 2); g.lineTo(-8, 6.5); g.closePath();
-  g.fillStyle = cork; g.fill(); g.strokeStyle = "#6d5434"; g.lineWidth = 0.8; g.stroke();
-  g.fillStyle = "#15965f"; g.fillRect(-9, -6.8, 4.6, 13.6);
-  g.fillStyle = "#e63442"; g.fillRect(-6, -6.8, 1.6, 13.6);
-  g.restore();
+  paintShuttle(nose[0], nose[1], Math.atan2(nose[1] - tail[1], nose[0] - tail[0]), Math.min(nose[2], 1.8));
 }
 
 function drawLand(c, land) {
@@ -2352,9 +2368,9 @@ function drawClassic(S, M) {
   const sh = S.s, tr = S.trail || [];
   const high = clamp((GROUND - sh.y) / 500, 0, 1), wide = 30 - 18 * high;
   canvas.ellipse(rgb(0, 0, 0, Math.floor(150 - 80 * high)), sh.x - wide / 2, GROUND + 4, wide, 8);
-  for (let i = 0; i < tr.length - 1; i++) canvas.circle(rgb(120, 196, 255), tr[i][0], tr[i][1], 0.5 + 3.5 * i / Math.max(tr.length, 1));
+  for (let i = 0; i < tr.length - 1; i++) canvas.circle(rgb(150, 205, 255, 150), tr[i][0], tr[i][1], 0.3 + 1.5 * i / Math.max(tr.length, 1));
   const ang = Math.hypot(sh.vx, sh.vy) < 0.5 ? Math.PI / 2 : Math.atan2(sh.vy, sh.vx);
-  paintShuttle(sh.x, sh.y, ang, 1.05);
+  paintShuttle(sh.x, sh.y, ang, 1);
   if (S.land) {
     const [lx, ok] = S.land, col = ok ? rgb(80, 255, 120) : rgb(255, 60, 60);
     canvas.ellipse(col, lx - 20, GROUND - 5, 40, 14, 4);
