@@ -131,6 +131,7 @@ const JUMP_SPEED = 13.5;
 const PLAYER_GRAVITY = 0.65;
 const SWING_FRAMES = 14;
 const SWING_COOLDOWN = 8;
+const DUCK_DROP = 30;         // how far a crouching player goes down
 const SHOULDER = 56;          // shoulder height above the feet
 const ARM = 68;               // shoulder -> centre of the racket head
 const REACH = 52;             // hit radius around the racket head
@@ -164,7 +165,7 @@ const RED = [232, 70, 78];
 const MUTED = rgb(160, 176, 208);
 
 // A command is what a player "presses" in one frame. Keyboard and AI both produce this.
-const command = (move, jump, swing, shot, side = 0) => ({ move, jump, swing, shot, side });
+const command = (move, jump, swing, shot, side = 0, duck = false) => ({ move, jump, swing, shot, side, duck });
 const stepScale = (a, b) => a && b ? Math.SQRT1_2 : 1;        // diagonal is not faster
 const IDLE = command(0, false, false, "medium");
 
@@ -582,6 +583,7 @@ class Player {
     this.y = GROUND;
     this.vy = 0;
     this.onGround = true;
+    this.duck = 0;
     this.swing = 0;
     this.cooldown = 0;
     this.hitDone = false;
@@ -591,7 +593,7 @@ class Player {
 
   head() {
     const a = racketAngle(this.swing);
-    return [this.x + this.dir * Math.cos(a) * ARM, this.y - SHOULDER + Math.sin(a) * ARM];
+    return [this.x + this.dir * Math.cos(a) * ARM, this.y - SHOULDER + this.duck * DUCK_DROP + Math.sin(a) * ARM];
   }
 
   // Does the racket meet the shuttle between the last frame and this one?
@@ -628,6 +630,7 @@ class Player {
       this.vy = -JUMP_SPEED;
       this.onGround = false;
     }
+    this.duck = clamp(this.duck + (cmd.duck && this.onGround ? 0.25 : -0.25), 0, 1);
     this.vy += PLAYER_GRAVITY;
     this.y += this.vy;
     if (this.y >= GROUND) {
@@ -644,11 +647,12 @@ class Player {
   }
 
   draw() {
-    const c = canvas, x = this.x, y = this.y, d = this.dir;
+    const c = canvas, x = this.x, d = this.dir;
+    const drop = (this.duck || 0) * DUCK_DROP, base = this.y, y = base + drop;     // y = upper body
     const color = rgb(...this.color);
     const dark = rgb(...this.color.map(v => Math.floor(v * 0.6)));
     const skin = rgb(236, 188, 148), skinBack = rgb(196, 148, 114);
-    const shrink = clamp(1 - (GROUND - y) / 300, 0.4, 1);
+    const shrink = clamp(1 - (GROUND - base) / 300, 0.4, 1);
     c.ellipse(rgb(0, 0, 0, 90), x - 30 * shrink, GROUND - 5, 60 * shrink, 12);
     // legs
     const swing = Math.sin(this.stride) * 12;
@@ -656,11 +660,11 @@ class Player {
     for (const [side, colr] of [[-1, skinBack], [1, skin]]) {
       let foot, knee;
       if (this.onGround) {
-        foot = [x + side * 13 + side * swing, y - 4];
-        knee = [(hip[0] + foot[0]) / 2 + d * 5, y - 18];
+        foot = [x + side * 13 + side * swing, base - 4];
+        knee = [(hip[0] + foot[0]) / 2 + d * (5 + drop * 0.6), base - 18 + drop * 0.3];
       } else {
-        foot = [x + side * 12 - d * 10, y - 12];
-        knee = [x + side * 10 + d * 8, y - 22];
+        foot = [x + side * 12 - d * 10, base - 12];
+        knee = [x + side * 10 + d * 8, base - 22];
       }
       c.limb(colr, hip, knee, 8);
       c.limb(colr, knee, foot, 7);
@@ -809,20 +813,21 @@ class Brain {
   }
 
   // would a swing started now touch the shuttle? uses the same racket as the human
-  contactFrame(path, move, side, sh) {
+  contactFrame(path, move, side, sh, duck = false) {
     const me = this.me;
     const [lo, hi] = me.limits;
-    let { x, y, z, vy } = me;
+    let { x, y, z, vy, duck: low } = me;
     const v = PLAYER_SPEED * stepScale(move, side);
     for (let i = 0; i < Math.min(SWING_FRAMES, path.length); i++) {
       x = clamp(x + move * v, lo, hi);
       z = clamp(z + side * v, -MOVE_Z, MOVE_Z);
+      low = clamp(low + (duck && y >= GROUND ? 0.25 : -0.25), 0, 1);
       vy += PLAYER_GRAVITY;
       y += vy;
       if (y >= GROUND) { y = GROUND; vy = 0; }
       const a = racketAngle(SWING_FRAMES - i);
       const hx = x + me.dir * Math.cos(a) * ARM;
-      const hy = y - SHOULDER + Math.sin(a) * ARM;
+      const hy = y - SHOULDER + low * DUCK_DROP + Math.sin(a) * ARM;
       const [sx, sy] = path[i];
       if (Math.abs(sh.z + sh.vz * (i + 1) - z) > REACH_Z - 12) continue;
       const dist = Math.hypot(sx - hx, sy - hy);
@@ -883,8 +888,9 @@ class Brain {
     const jump = this.jumpPlan && me.onGround && frames >= 12 && frames <= 22 &&
                  my < GROUND - 150 && Math.abs(target - me.x) < 60 && Math.abs(targetZ - me.z) < 60;
 
+    const duck = me.onGround && !jump && frames < 16 && my > GROUND - 70;     // bend for a low shuttle
     let swing = false;
-    if (me.swing === 0 && me.cooldown === 0 && this.contactFrame(path, move, side, sh) !== null) {
+    if (me.swing === 0 && me.cooldown === 0 && this.contactFrame(path, move, side, sh, duck) !== null) {
       if (this.hesitate > 0) {
         this.hesitate -= 1;
       } else {
@@ -892,7 +898,7 @@ class Brain {
         this.shot = this.chooseShot();
       }
     }
-    return command(move, jump, swing, this.shot, side);
+    return command(move, jump, swing, this.shot, side, duck);
   }
 }
 
@@ -1064,6 +1070,7 @@ class Match {
       return this.fault(p, "Service fault: in front of the short service line.");
     }
     applyShot(this.shuttle, p, "serve", this.aimOf(p));
+    if (this.flat) this.shuttle.vz = 0;
     this.afterHit(p, "serve");
     this.state = "play";
     this.serveLive = true;
@@ -1087,6 +1094,7 @@ class Match {
     if ((sh.x - NET_X) * p.dir > 8) return this.fault(p, "Fault: hit the shuttle over the net.");
     const kind = shot === "power" && !p.onGround ? "smash" : shot;    // power shot in the air
     applyShot(sh, p, kind, this.aimOf(p));
+    if (this.flat) sh.vz = 0;
     this.afterHit(p, kind);
     if (this.serveLive && p !== this.players[this.server]) this.serveLive = false;
   }
@@ -1135,6 +1143,8 @@ class Match {
     const sh = this.shuttle;
     this.curShot = humanCmd.shot;
     this.humanSide = humanCmd.side;
+    this.flat = !!humanCmd.noAim;                 // side view: the whole rally stays on the centre line
+    if (this.flat) { for (const p of this.players) p.z = 0; sh.z = sh.vz = 0; }
     if (this.state !== "serve" && this.state !== "play") {
       for (const p of this.players) p.update(IDLE);
       if (this.state !== "matchover") this.tickTimers();
@@ -1143,6 +1153,7 @@ class Match {
 
     // both commands are decided from the same picture, then applied by the same code
     const commands = [humanCmd, this.brain.think(this)];
+    if (this.flat) commands[1].side = 0;
     this.players.forEach((p, i) => {
       p.update(commands[i]);
       if (commands[i].swing && p.startSwing()) this.sfx.play("swing");
@@ -1276,7 +1287,7 @@ class Match {
       c.rect(active ? GOLD : rgb(26, 40, 74), x, 673, 140, 34, 10);
       c.text(k ? `${k}  ${label}` : label, 17, x + 70, 691, active ? INK : rgb(215, 226, 248));
     });
-    c.text("Arrows move    W/J jump", 16, 40, 691, MUTED, "left");
+    c.text(app.view === "side" ? "\u2191 jump  \u2193 crouch" : "Arrows move   W/J jump", 16, 40, 691, MUTED, "left");
     c.text("SPACE hit / serve", 16, W - 40, 691, MUTED, "right");
   }
 
@@ -1396,7 +1407,7 @@ class Menu {
 
 const HELP_LINES = [
   ["CONTROLS", true],
-  ["Arrow keys: move (matches the camera)    W or J: jump    SPACE: hit and serve    R: replay", false],
+  ["Arrows: move   SIDE view: Up = jump, Down = crouch   Others: W / J = jump   SPACE: hit   R: replay", false],
   ["SPACE alone = MEDIUM shot      Hold A + SPACE = POWER shot (SMASH if you are in the air)", false],
   ["Hold S + SPACE = NET SHOT      Hold D + SPACE = LOB (high and deep)", false],
   ["P or ESC: pause / resume      F11 or F: full screen", false],
@@ -1414,7 +1425,7 @@ const HELP_LINES = [
 
 const TOUCH_HELP_LINES = [
   ["CONTROLS", true],
-  ["Left thumb joystick: move anywhere (matches the camera)      JUMP button: jump", false],
+  ["Joystick: move.  SIDE view: up = jump, down = crouch.  Other views: JUMP button", false],
   ["Right thumb:  HIT (medium shot and serve)", false],
   ["POWER = hard shot (SMASH in the air)    NET = soft drop    LOB = high and deep", false],
   ["PAUSE button (top right): pause / resume", false],
@@ -1620,13 +1631,18 @@ class App {
     const axis = (plus, minus, v) => (k.has(plus) || v > MOVE_PULL ? 1 : 0) - (k.has(minus) || v < -MOVE_PULL ? 1 : 0);
     const right = axis("ArrowRight", "ArrowLeft", this.stick.x);
     const up = axis("ArrowUp", "ArrowDown", -this.stick.y);
-    // side and top view: left/right = back/forward. real view: up/down = forward/back
-    const side = this.view !== "real";
-    const move = side ? right : up, across = side ? -up : right;
-    const jump = k.has("KeyW") || k.has("KeyJ") || held.has("jump") || this.jumpTap;
+    const side = this.view === "side";
+    let move = this.view === "real" ? up : right, across = this.view === "real" ? right : -up;
+    let jump = k.has("KeyW") || k.has("KeyJ") || held.has("jump") || this.jumpTap, duck = false;
+    if (side) {                        // side view: only forward / back; up = jump, down (towards you) = crouch
+      move = right;
+      jump = jump || k.has("ArrowUp") || this.stick.y < -0.5;
+      duck = !jump && (k.has("ArrowDown") || this.stick.y > 0.5);
+      across = 0;                      // nothing moves across the court
+    }
     this.jumpTap = false;
     const shot = k.has("KeyA") ? "power" : k.has("KeyS") ? "net" : k.has("KeyD") ? "clear" : this.padShot;
-    this.match.update(command(move, jump, this.swingWait > 0, shot, across));
+    this.match.update(Object.assign(command(move, jump, this.swingWait > 0, shot, across, duck), { noAim: side }));
     if (this.match.human.swing === SWING_FRAMES || !["serve", "play"].includes(this.match.state)) {
       this.swingWait = 0;                                   // the swing has started
     } else {
@@ -1905,14 +1921,14 @@ function P(c, X, Y, Z) { const v = toCam(c, X, Y, Z); return v[0] < NEAR ? null 
 // the three game cameras (Y is height above the floor, Z is sideways)
 const EYE = 128;
 function presetFor(view, S, replay = false) {
-  const me = S.p[0], hx = me.x, hz = me.z, up = GROUND - me.y;
+  const me = S.p[0], hx = me.x, hz = me.z, up = GROUND - me.y - (me.duck || 0) * DUCK_DROP;
   if (view === "real") {
     if (replay) return lookAt(hx - 430, 290, hz * 0.85, hx + 330, 30, hz * 0.4, 760);   // replays: from behind
     const high = clamp(GROUND - S.s.y - 150, 0, 420);                  // the eyes follow a high shuttle
     return lookAt(hx - 80, up + EYE + 12, hz, hx + 480, 25 + up * 0.6 + high * 0.5, hz * 0.55 + (S.s.z - hz) * 0.3, 560);
   }
-  if (view === "top")  return lookAt(640, 1066, 431, 640, 0, -35, 1107);     // high, whole court
-  return lookAt(640, 708, 906, 640, 0, -125, 1012);                          // side, a little from above
+  if (view === "top")  return lookAt(493, 919, 757, 650, 0, -38, 1063);    // high above
+  return lookAt(NET_X, 216, 1200, NET_X, 216, 0, 1060);                    // straight from the side
 }
 
 // ------------------------------------------------------------ 3D drawing helpers
@@ -1979,51 +1995,76 @@ function drawRoom(c) {
   L([NET_X - SHORT_LINE, 0, 0], [bl, 0, 0]); L([NET_X + SHORT_LINE, 0, 0], [br, 0, 0]);
 }
 
+function drawSideNet(c) {
+  const T = 165, B = 55, X = NET_X, w = 11;
+  line3(c, [X, 0, 0], [X, T, 0], rgb(226, 232, 242), 6);                        // post
+  fillPoly(c, [[X - w, B, 0], [X + w, B, 0], [X + w, T, 0], [X - w, T, 0]], rgb(8, 14, 30, 220));
+  const mesh = rgb(220, 232, 255, 210);
+  for (let y = B + 11; y < T - 8; y += 11) line3(c, [X - w, y, 0], [X + w, y, 0], mesh, 1.2);
+  for (const x of [X - w, X, X + w]) line3(c, [x, B, 0], [x, T, 0], mesh, 1.4);
+  line3(c, [X - w, B, 0], [X + w, B, 0], WHITE, 3);
+  fillPoly(c, [[X - w - 5, T - 7, 0], [X + w + 5, T - 7, 0], [X + w + 5, T + 6, 0], [X - w - 5, T + 6, 0]], WHITE);
+  line3(c, [X - w - 5, T - 8, 0], [X + w + 5, T - 8, 0], rgb(230, 52, 66), 3);
+  fillPoly(c, [[X - 15, 0, 0], [X + 15, 0, 0], [X + 15, 9, 0], [X - 15, 9, 0]], GOLD);
+}
+
 function drawNet(c) {
-  const T = 165, ZZ = 235, X = NET_X;
-  fillPoly(c, [[X, 0, -ZZ], [X, T, -ZZ], [X, T, ZZ], [X, 0, ZZ]], rgb(10, 16, 30, 150));
-  const mesh = rgb(150, 170, 205, 170);
-  for (let h = 12; h < T - 12; h += 15) line3(c, [X, h, -ZZ], [X, h, ZZ], mesh, 0.8);
-  for (let z = -ZZ + 20; z < ZZ; z += 20) line3(c, [X, 0, z], [X, T - 14, z], mesh, 0.8);
-  fillPoly(c, [[X, T - 14, -ZZ], [X, T, -ZZ], [X, T, ZZ], [X, T - 14, ZZ]], WHITE);
-  for (const z of [-ZZ, ZZ]) line3(c, [X, 0, z], [X, T + 10, z], rgb(226, 232, 242), 7);
+  if (isSideCam(c)) return drawSideNet(c);
+  const T = 165, B = 48, ZZ = 232, X = NET_X;
+  const quad = (y0, y1, col) => fillPoly(c, [[X, y0, -ZZ], [X, y1, -ZZ], [X, y1, ZZ], [X, y0, ZZ]], col);
+  line3(c, [X, 0.6, -ZZ], [X, 0.6, ZZ], rgb(0, 0, 0, 110), 7);                 // shadow on the floor
+  quad(B, T, rgb(8, 14, 30, 105));
+  const mesh = rgb(235, 242, 255, 175);
+  for (let y = B + 13; y < T - 14; y += 13) line3(c, [X, y, -ZZ], [X, y, ZZ], mesh, 1.1);
+  for (let z = -ZZ + 16; z < ZZ; z += 16) line3(c, [X, B, z], [X, T - 14, z], mesh, 1.1);
+  line3(c, [X, B, -ZZ], [X, B, ZZ], WHITE, 4);                                 // bottom cord
+  quad(T - 15, T, WHITE);                                                      // top tape
+  line3(c, [X, T - 16, -ZZ], [X, T - 16, ZZ], rgb(230, 52, 66), 3.5);
+  line3(c, [X, T + 1, -ZZ], [X, T + 1, ZZ], GOLD, 3);
+  for (const z of [-ZZ, ZZ]) {                                                 // posts
+    line3(c, [X, 0, z], [X, T + 8, z], rgb(30, 38, 58), 13);
+    line3(c, [X, 0, z], [X, T + 8, z], GOLD, 8);
+    ball3(c, [X, T + 12, z], 8, rgb(230, 52, 66));
+    ell3(c, [X, 1, z], [15, 0, 0], [0, 0, 15], rgb(40, 48, 70), GOLD, 2);
+  }
 }
 
 function drawFigure(cam, pl, sn) {
   const c = shifted(cam, sn.z);
   const d = pl.dir, x = sn.x, h = GROUND - sn.y;
+  const drop = (sn.duck || 0) * DUCK_DROP, u = h - drop;       // u = upper body height
   const col = rgb(...pl.color), skin = rgb(236, 188, 148), skinB = rgb(196, 148, 114);
   const sw = Math.sin(sn.stride) * 12;
   for (const side of [-1, 1]) {                                   // legs
     const z = side * 9, cs = side < 0 ? skinB : skin; let foot, knee;
-    if (sn.onGround) { foot = [x + side * 13 + side * sw, h + 4, z]; knee = [(x + foot[0]) / 2 + d * 5, h + 18, z]; }
+    if (sn.onGround) { foot = [x + side * 13 + side * sw, h + 4, z]; knee = [(x + foot[0]) / 2 + d * (5 + drop * 0.6), h + 18 - drop * 0.3, z]; }
     else { foot = [x + side * 12 - d * 10, h + 12, z]; knee = [x + side * 10 + d * 8, h + 22, z]; }
-    limb3(c, [x, h + 34, z], knee, 8, cs); limb3(c, knee, foot, 7, cs);
+    limb3(c, [x, u + 34, z], knee, 8, cs); limb3(c, knee, foot, 7, cs);
     limb3(c, [foot[0] - d * 3, foot[1], z], [foot[0] + d * 8, foot[1], z], 7, WHITE);
   }
-  limb3(c, [x, h + 56, -12], [x - d * 20, h + 40 + (sn.onGround ? 0 : 8), -12], 6, skinB);   // back arm
-  limb3(c, [x, h + 30, 0], [x, h + 40, 0], 26, rgb(226, 232, 244));                          // shorts
-  limb3(c, [x, h + 42, 0], [x, h + 60, 0], 28, col);                                         // shirt
+  limb3(c, [x, u + 56, -12], [x - d * 20, u + 40 + (sn.onGround ? 0 : 8), -12], 6, skinB);   // back arm
+  limb3(c, [x, u + 30, 0], [x, u + 40, 0], 26, rgb(226, 232, 244));                          // shorts
+  limb3(c, [x, u + 42, 0], [x, u + 60, 0], 28, col);                                         // shirt
   const toCamV = Math.hypot(c.x - x, c.z, c.y - h - 80) || 1;
   const front = d * (c.x - x) / toCamV > -0.25;                    // is the face turned to the camera?
-  ball3(c, [x, h + 78, 0], 12.5, rgb(38, 26, 20));
-  if (front) { ball3(c, [x + d * 2.5, h + 77, 0], 10.5, skin); ball3(c, [x + d * 8, h + 79, 0], 1.8, INK); }
+  ball3(c, [x, u + 78, 0], 12.5, rgb(38, 26, 20));
+  if (front) { ball3(c, [x + d * 2.5, u + 77, 0], 10.5, skin); ball3(c, [x + d * 8, u + 79, 0], 1.8, INK); }
   const a = racketAngle(sn.swing), ca = d * Math.cos(a), sa = Math.sin(a);       // racket arm
-  const Z = 12, hand = [x + ca * 31, h + 56 - sa * 31, Z];
-  const elbow = [x + ca * 17 - sa * d * 4, h + 56 - (sa * 17 + 4), Z];
-  const head = [x + ca * ARM, h + 56 - sa * ARM, Z], grip = [x + ca * (ARM - 15), h + 56 - sa * (ARM - 15), Z];
-  limb3(c, [x, h + 56, Z], elbow, 7, skin); limb3(c, elbow, hand, 6, skin);
+  const Z = 12, hand = [x + ca * 31, u + 56 - sa * 31, Z];
+  const elbow = [x + ca * 17 - sa * d * 4, u + 56 - (sa * 17 + 4), Z];
+  const head = [x + ca * ARM, u + 56 - sa * ARM, Z], grip = [x + ca * (ARM - 15), u + 56 - sa * (ARM - 15), Z];
+  limb3(c, [x, u + 56, Z], elbow, 7, skin); limb3(c, elbow, hand, 6, skin);
   limb3(c, hand, grip, 4, rgb(40, 40, 48));
   if (sn.swing > 0) for (const [back, shade] of [[6, 60], [3, 110]]) {          // swing blur
     const pa = racketAngle(Math.min(SWING_FRAMES, sn.swing + back));
-    ell3(c, [x + d * Math.cos(pa) * ARM, h + 56 - Math.sin(pa) * ARM, Z], [10, 0, 0], [0, 0, 10], null, rgb(255, 255, 255, shade), 2);
+    ell3(c, [x + d * Math.cos(pa) * ARM, u + 56 - Math.sin(pa) * ARM, Z], [10, 0, 0], [0, 0, 10], null, rgb(255, 255, 255, shade), 2);
   }
   let gx = head[0] - grip[0], gy = head[1] - grip[1]; const gl = Math.hypot(gx, gy) || 1; gx = gx / gl * 14; gy = gy / gl * 14;
   ell3(c, head, [gx, gy, 0], [0, 0, 14], rgb(190, 215, 230), col, 3);
   const st = rgb(120, 145, 170);
   line3(c, [head[0] - gx * .8, head[1] - gy * .8, Z], [head[0] + gx * .8, head[1] + gy * .8, Z], st, 1);
   line3(c, [head[0], head[1], Z - 11], [head[0], head[1], Z + 11], st, 1);
-  const tag = P(c, x, h + 112, 0);                                  // name tag
+  const tag = P(c, x, u + 112, 0);                                  // name tag
   if (tag) {
     const k = clamp(tag[2], 0.7, 1.25);
     canvas.rect(rgb(10, 18, 38, 200), tag[0] - 27 * k, tag[1] - 11 * k, 54 * k, 22 * k, 10 * k);
@@ -2044,18 +2085,38 @@ function drawShuttle(c, S) {
   const sp = Math.hypot(sh.vx, sh.vy); let hx = 0, hy = -1;
   if (sp >= 0.5) { hx = sh.vx / sp; hy = -sh.vy / sp; }
   const T = [X - hx * 26, Y - hy * 26, Z];
-  const nose = P(c, X, Y, Z); if (!nose) return;
-  const tri = o => {
-    const a = P(c, T[0] + o[0], T[1] + o[1], T[2] + o[2]), b = P(c, T[0] - o[0], T[1] - o[1], T[2] - o[2]);
-    if (!a || !b) return;
-    canvas.polygon(rgb(252, 252, 252), [nose, a, b]);
-    canvas.line(rgb(170, 180, 200), nose, a, 1); canvas.line(rgb(170, 180, 200), nose, b, 1);
-    canvas.polygon(rgb(120, 130, 150), [nose, a, b], 1);
-  };
-  tri([-hy * 13, hx * 13, 0]); tri([0, 0, 13]);
-  const q = P(c, X, Y, Z); if (!q) return;
-  canvas.circle(rgb(255, 214, 40), q[0], q[1], 7.5 * q[2]);
-  canvas.circle(rgb(232, 84, 30), q[0], q[1], 4 * q[2]);
+  const nose = P(c, X, Y, Z), tail = P(c, T[0], T[1], T[2]); if (!nose || !tail) return;
+  paintShuttle(nose[0], nose[1], Math.atan2(nose[1] - tail[1], nose[0] - tail[0]), Math.min(nose[2], 2) * 1.2);
+}
+
+// goose-feather shuttle: cork nose at (x, y), flying towards angle "ang"
+function paintShuttle(x, y, ang, s) {
+  const g = canvas.ctx; g.save(); g.translate(x, y); g.rotate(ang); g.scale(s, s);
+  g.lineJoin = g.lineCap = "round";
+  g.shadowColor = "rgba(190,225,255,.8)"; g.shadowBlur = 9;
+  const feathers = [-3, 3, -2, 2, -1, 1, 0];                    // outer ones first, the middle one on top
+  for (const k of feathers) {
+    const ey = k * 5.2, ex = -33 + Math.abs(k) * 1.4;
+    g.beginPath(); g.moveTo(-7, k * 1.5 - 1);
+    g.quadraticCurveTo(ex + 12, ey - 4.6, ex + 2, ey - 3.6);
+    g.quadraticCurveTo(ex - 4, ey, ex + 2, ey + 3.6);
+    g.quadraticCurveTo(ex + 12, ey + 4.6, -7, k * 1.5 + 1); g.closePath();
+    g.fillStyle = Math.abs(k) % 2 ? "#e9eef6" : "#ffffff"; g.fill();
+    g.shadowBlur = 0; g.strokeStyle = "#8d9ab3"; g.lineWidth = 0.7; g.stroke();
+    g.beginPath(); g.moveTo(-7, k * 1.5); g.lineTo(ex + 1, ey); g.strokeStyle = "#b6a578"; g.lineWidth = 0.9; g.stroke();
+  }
+  for (const [px, half] of [[-14, 7.5], [-20, 11]]) {           // stitching threads
+    g.beginPath(); g.moveTo(px, -half); g.quadraticCurveTo(px + 3, 0, px, half);
+    g.strokeStyle = "#d9deea"; g.lineWidth = 1.8; g.stroke();
+    g.strokeStyle = "#7f8aa6"; g.lineWidth = 0.5; g.stroke();
+  }
+  const cork = g.createRadialGradient(0, -3, 1, -3, 0, 11);     // rounded cork with a coloured band
+  cork.addColorStop(0, "#ffffff"); cork.addColorStop(0.6, "#f3e3c2"); cork.addColorStop(1, "#b9925c");
+  g.beginPath(); g.moveTo(-8, -6.5); g.lineTo(-3, -6.5); g.arc(-3, 0, 6.5, -Math.PI / 2, Math.PI / 2); g.lineTo(-8, 6.5); g.closePath();
+  g.fillStyle = cork; g.fill(); g.strokeStyle = "#6d5434"; g.lineWidth = 0.8; g.stroke();
+  g.fillStyle = "#15965f"; g.fillRect(-9, -6.8, 4.6, 13.6);
+  g.fillStyle = "#e63442"; g.fillRect(-6, -6.8, 1.6, 13.6);
+  g.restore();
 }
 
 function drawLand(c, land) {
@@ -2068,13 +2129,13 @@ function drawLand(c, land) {
 }
 
 function drawOwnRacket(cam, pl, sn) {
-  const c = shifted(cam, sn.z), x = sn.x, h = GROUND - sn.y, a = racketAngle(sn.swing);
+  const c = shifted(cam, sn.z), x = sn.x, h = GROUND - sn.y - (sn.duck || 0) * DUCK_DROP, a = racketAngle(sn.swing);
   const at = k => [x + 30 + Math.cos(a) * k * 0.8, h + 62 - Math.sin(a) * k * 0.8, 74];
   limb3(c, [x + 14, h + 40, 68], at(22), 7, rgb(236, 188, 148));
   limb3(c, at(22), at(ARM - 15), 4, rgb(40, 40, 48));
   ell3(c, at(ARM), [11 * Math.cos(a), -11 * Math.sin(a), 0], [0, 0, 11], rgb(190, 215, 230, 110), rgb(...pl.color), 2.5);
 }
-const isEyeView = (cam, S) => Math.hypot(cam.x - (S.p[0].x - 80), cam.y - (GROUND - S.p[0].y + EYE + 12), cam.z - S.p[0].z) < 110;
+const isEyeView = (cam, S) => Math.hypot(cam.x - (S.p[0].x - 80), cam.y - (GROUND - S.p[0].y - (S.p[0].duck || 0) * DUCK_DROP + EYE + 12), cam.z - S.p[0].z) < 110;
 
 // small court map so you always know where everyone is and where the shuttle will land
 function drawMap(S) {
@@ -2089,12 +2150,14 @@ function drawMap(S) {
   c.circle(rgb(255, 140, 40), X(S.s.x), Z(S.s.z), 4.5);
 }
 
+const isSideCam = cam => Math.abs(cam.x - NET_X) < 60 && cam.z > 900 && cam.y < 330;
+
 function drawScene(cam, S, M) {
   prep(cam); drawRoom(cam);
   const shadow = (x, z, r, a) => ell3(cam, [x, 0.4, z], [r, 0, 0], [0, 0, r * 0.55], rgb(0, 0, 0, a));
   S.p.forEach(p => shadow(p.x, p.z, 30 * clamp(1 - (GROUND - p.y) / 300, 0.4, 1), 90));
   const hh = clamp((GROUND - S.s.y) / 500, 0, 1); shadow(S.s.x, S.s.z, 15 - 9 * hh, 150 - 80 * hh);
-  if (S.aim) ell3(cam, [S.aim[0], 1, S.aim[1]], [30, 0, 0], [0, 0, 30], rgb(255, 204, 64, 60), GOLD, 3);   // where it will land
+  if (S.aim && !isSideCam(cam)) ell3(cam, [S.aim[0], 1, S.aim[1]], [30, 0, 0], [0, 0, 30], rgb(255, 204, 64, 60), GOLD, 3);   // where it will land
   const far = [], near = [];
   const add = (x, y, z, fn) => ((x < NET_X) === (cam.x < NET_X) ? near : far).push([toCam(cam, x, y, z)[0], fn]);
   const eyes = isEyeView(cam, S);
@@ -2115,7 +2178,7 @@ function drawScene(cam, S, M) {
 // ------------------------------------------------------------ snapshots (for live drawing and replays)
 function snapOf(m) {
   const sh = m.shuttle;
-  return { p: m.players.map(p => ({ x: p.x, y: p.y, z: p.z, swing: p.swing, stride: p.stride, onGround: p.onGround })),
+  return { p: m.players.map(p => ({ x: p.x, y: p.y, z: p.z, duck: p.duck, swing: p.swing, stride: p.stride, onGround: p.onGround })),
            s: { x: sh.x, y: sh.y, z: sh.z, vx: sh.vx, vy: sh.vy }, land: m.land };
 }
 function liveSnap(m) {
@@ -2130,7 +2193,7 @@ function frameAt(frames, idx) {
   const i = clamp(Math.floor(idx), 0, frames.length - 1), j = Math.min(frames.length - 1, i + 1), f = idx - Math.floor(idx);
   const a = frames[i], b = frames[j], L = (p, q) => p + (q - p) * f, trail = [];
   for (let k = Math.max(0, i - 12); k <= i; k++) trail.push([frames[k].s.x, frames[k].s.y, frames[k].s.z]);
-  return { p: [0, 1].map(n => ({ x: L(a.p[n].x, b.p[n].x), y: L(a.p[n].y, b.p[n].y), z: L(a.p[n].z, b.p[n].z), swing: a.p[n].swing,
+  return { p: [0, 1].map(n => ({ x: L(a.p[n].x, b.p[n].x), y: L(a.p[n].y, b.p[n].y), z: L(a.p[n].z, b.p[n].z), swing: a.p[n].swing, duck: a.p[n].duck,
                                  stride: a.p[n].stride, onGround: a.p[n].onGround })),
            s: { x: L(a.s.x, b.s.x), y: L(a.s.y, b.s.y), z: L(a.s.z, b.s.z), vx: a.s.vx, vy: a.s.vy }, trail, land: b.land || a.land };
 }
@@ -2138,7 +2201,8 @@ function frameAt(frames, idx) {
 // ------------------------------------------------------------ video recording
 let recOn = false;
 function pickMime() {
-  const list = ["video/mp4;codecs=avc1.640028,mp4a.40.2", "video/mp4", "video/webm;codecs=vp9,opus", "video/webm;codecs=vp8,opus", "video/webm"];
+  const list = ["video/mp4;codecs=avc1.640028,mp4a.40.2", "video/mp4;codecs=avc1.4d002a,mp4a.40.2", "video/mp4;codecs=avc1.42E01F,mp4a.40.2",
+                "video/webm;codecs=vp8,opus", "video/webm;codecs=vp9,opus", "video/webm"];
   return list.find(t => MediaRecorder.isTypeSupported(t)) || "";
 }
 function startRec(a, n) {
@@ -2281,8 +2345,26 @@ Match.prototype.drawHud2 = function () {                    // scoreboard etc. (
   c.text(`AI: ${this.level.name.toUpperCase()}`, 20, W - 20, 24, GOLD, "right");
 };
 
+// side view: the classic, perfectly straight 2D picture
+function drawClassic(S, M) {
+  drawArena();
+  S.p.forEach((sn, i) => Object.assign(Object.create(M.players[i]), sn).draw());
+  const sh = S.s, tr = S.trail || [];
+  const high = clamp((GROUND - sh.y) / 500, 0, 1), wide = 30 - 18 * high;
+  canvas.ellipse(rgb(0, 0, 0, Math.floor(150 - 80 * high)), sh.x - wide / 2, GROUND + 4, wide, 8);
+  for (let i = 0; i < tr.length - 1; i++) canvas.circle(rgb(120, 196, 255), tr[i][0], tr[i][1], 0.5 + 3.5 * i / Math.max(tr.length, 1));
+  const ang = Math.hypot(sh.vx, sh.vy) < 0.5 ? Math.PI / 2 : Math.atan2(sh.vy, sh.vx);
+  paintShuttle(sh.x, sh.y, ang, 1.05);
+  if (S.land) {
+    const [lx, ok] = S.land, col = ok ? rgb(80, 255, 120) : rgb(255, 60, 60);
+    canvas.ellipse(col, lx - 20, GROUND - 5, 40, 14, 4);
+    canvas.rect(col, lx - 28, GROUND + 13, 56, 28, 14);
+    canvas.text(ok ? "IN" : "OUT", 18, lx, GROUND + 28, INK);
+  }
+}
+
 function render(S, cam, M, opt) {
-  drawScene(cam, S, M);
+  if (opt.view === "side") drawClassic(S, M); else drawScene(cam, S, M);
   const rec = recOn && app.recSess;
   if (rec) grab("clean");                                   // video without any HUD
   M.drawHud2(); if (opt.live && app.view === "real") drawMap(S); M.drawOverlay();
@@ -2296,28 +2378,26 @@ function render(S, cam, M, opt) {
     if (opt.live) { canvas.rect(rgb(8, 12, 22, 175), 0, 666, W, 54); M.drawShotChips(); }
   }
   if (opt.skip) {
-    canvas.rect(rgb(0, 0, 0, 130), NET_X - 204, 596, 416, 112, 28);
-    canvas.rect(GOLD, NET_X - 210, 590, 420, 112, 28);
-    canvas.rect(WHITE, NET_X - 210, 590, 420, 112, 28, 4);
-    canvas.text("SKIP  \u25B6\u25B6", 52, NET_X, 633, INK);
-    canvas.text(touchMode ? "Tap anywhere" : "Tap or press SPACE", 20, NET_X, 678, INK);
+    canvas.rect(GOLD, W - 164, 650, 144, 48, 24);
+    canvas.rect(WHITE, W - 164, 650, 144, 48, 24, 2);
+    canvas.text("SKIP  \u25B6\u25B6", 21, W - 92, 675, INK);
   }
 }
 Match.prototype.draw = function () {
   const S = liveSnap(this);
   if (!app.camCur) app.camCur = presetFor(app.view, S);
-  render(S, app.camCur, this, { live: true });
+  render(S, app.camCur, this, { live: true, view: app.view });
 };
 
 // ------------------------------------------------------------ replays
-const REPLAY_BTN = { x: NET_X - 150, y: 180, w: 300, h: 60 };
+const REPLAY_BTN = { x: W - 224, y: 192, w: 208, h: 54 };     // right-hand corner, clear of the court
 const canReplay = a => !!(a.cfg.replay && a.last && a.last.m === a.match && a.scene === "playing" && a.match.state !== "play");
 function drawReplayButton(y) {
   const b = REPLAY_BTN;
   canvas.rect(rgb(0, 0, 0, 120), b.x + 4, y + 6, b.w, b.h, 30);
   canvas.rect(rgb(190, 36, 48), b.x, y, b.w, b.h, 30);
   canvas.rect(GOLD, b.x, y, b.w, b.h, 30, 3);
-  canvas.text(touchMode ? "\u25B6  REPLAY" : "\u25B6  REPLAY  (R)", 28, NET_X, y + b.h / 2 + 1);
+  canvas.text(touchMode ? "\u25B6  REPLAY" : "\u25B6  REPLAY (R)", 22, b.x + b.w / 2, y + b.h / 2 + 1);
 }
 function startReplay(a) {
   const m = a.match, src = a.last, n = src.rec.length, S0 = liveSnap(m);
@@ -2384,7 +2464,7 @@ App.prototype.update = function () {
     if (this.scene === "playing" && m.state === "matchover" && m.endTicks >= 90) finishRec(this, true);
     else if (!["playing", "paused", "replay", "videos"].includes(this.scene)) finishRec(this, false);
   }
-  if (this.scene === "playing" && m.state !== "serve" && m.state !== "play" && !m.replayed && m.endTicks >= 40) {
+  if (this.scene === "playing" && m.state !== "serve" && m.state !== "play" && !m.replayed && m.endTicks >= 10) {
     m.replayed = true;                                  // keep this rally; it plays only if asked for
     if (this.cfg.replay && m.rec.length > 20) this.last = { m, rec: m.rec.slice(), recBase: m.recBase, lastHit: m.lastHit };
   }
@@ -2413,7 +2493,7 @@ const _mouseDown = App.prototype.mouseDown;
 App.prototype.mouseDown = function (x, y) {
   if (this.scene === "replay") { endReplay(this); return; }
   if (canReplay(this)) {
-    const [wx, wy] = canvas.toWorld(x, y), b = REPLAY_BTN, top = this.match.state === "matchover" ? 640 : b.y;
+    const [wx, wy] = canvas.toWorld(x, y), b = REPLAY_BTN, top = this.match.state === "matchover" ? 650 : b.y;
     if (wx >= b.x && wx <= b.x + b.w && wy >= top && wy <= top + b.h) { startReplay(this); return; }
   }
   return _mouseDown.call(this, x, y);
@@ -2424,7 +2504,7 @@ const _draw = App.prototype.draw;
 App.prototype.draw = function () {
   if (this.scene === "replay" && this.rp) {
     canvas.resize(); canvas.clear();
-    render(this.rp.S, this.rp.cam, this.match, { badge: this.rp.label, skip: true }); return;
+    render(this.rp.S, this.rp.cam, this.match, { badge: this.rp.label, skip: true, view: this.rp.type === "normal" ? VIEWS[this.rp.seg] : null }); return;
   }
   if (this.scene === "videos") {
     canvas.resize(); canvas.clear(); drawArena(); canvas.veil(185);
@@ -2435,7 +2515,7 @@ App.prototype.draw = function () {
     return;
   }
   _draw.call(this);
-  if (canReplay(this)) drawReplayButton(this.match.state === "matchover" ? 640 : REPLAY_BTN.y);
+  if (canReplay(this)) drawReplayButton(this.match.state === "matchover" ? 650 : REPLAY_BTN.y);
 };
 App.prototype.openVideos = function (back) {
   this.videoBack = back;
@@ -2495,6 +2575,7 @@ vbox.addEventListener("pointerdown", e => {
 const _sync = window.syncButtons;
 window.syncButtons = function () {
   _sync();
+  document.getElementById("jump").hidden = app.view === "side";
   const show = !!app.match && ((app.scene === "playing" && app.match.state !== "matchover") || app.scene === "paused");
   vbox.hidden = !show; if (!show) return;
   const k = canvas.s * canvas.el.clientWidth / canvas.el.width, ox = canvas.ox / canvas.s, oy = canvas.oy / canvas.s;
