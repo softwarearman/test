@@ -1903,11 +1903,16 @@ const scr = (c, v) => { const s = c.focal / v[0]; return [CX + v[1] * s, CY - v[
 function P(c, X, Y, Z) { const v = toCam(c, X, Y, Z); return v[0] < NEAR ? null : scr(c, v); }
 
 // the three game cameras (Y is height above the floor, Z is sideways)
-function presetFor(view, S) {
-  const hx = S.p[0].x, hz = S.p[0].z;
-  if (view === "real") return lookAt(hx - 430, 290, hz * 0.85, hx + 330, 30, hz * 0.4, 760);   // behind you
-  if (view === "top")  return lookAt(-470, 660, 0, 600, -40, 0, 880);              // high, behind your baseline
-  return lookAt(730, 216, 1200, 640, 216, 0, 1000);                                // from the side
+const EYE = 128;
+function presetFor(view, S, replay = false) {
+  const me = S.p[0], hx = me.x, hz = me.z, up = GROUND - me.y;
+  if (view === "real") {
+    if (replay) return lookAt(hx - 430, 290, hz * 0.85, hx + 330, 30, hz * 0.4, 760);   // replays: from behind
+    const high = clamp(GROUND - S.s.y - 150, 0, 420);                  // the eyes follow a high shuttle
+    return lookAt(hx - 80, up + EYE + 12, hz, hx + 480, 25 + up * 0.6 + high * 0.5, hz * 0.55 + (S.s.z - hz) * 0.3, 560);
+  }
+  if (view === "top")  return lookAt(-700, 800, 0, 595, 0, 0, 1134);     // high, whole court
+  return lookAt(640, 600, 1010, 640, 75, 0, 930);                          // side, a little from above
 }
 
 // ------------------------------------------------------------ 3D drawing helpers
@@ -2035,19 +2040,22 @@ function drawShuttle(c, S) {
     if (p) canvas.circle(rgb(120, 196, 255), p[0], p[1], (0.5 + 3.5 * i / Math.max(tr.length, 1)) * p[2]);
   }
   const Z = sh.z, tip = P(c, X, Y, Z); if (!tip) return;
+  if (tip[2] > 3) c = Object.assign({}, c, { x: X - (X - c.x) * tip[2] / 3, y: Y - (Y - c.y) * tip[2] / 3, z: Z - (Z - c.z) * tip[2] / 3 });
   const sp = Math.hypot(sh.vx, sh.vy); let hx = 0, hy = -1;
   if (sp >= 0.5) { hx = sh.vx / sp; hy = -sh.vy / sp; }
   const T = [X - hx * 26, Y - hy * 26, Z];
+  const nose = P(c, X, Y, Z); if (!nose) return;
   const tri = o => {
     const a = P(c, T[0] + o[0], T[1] + o[1], T[2] + o[2]), b = P(c, T[0] - o[0], T[1] - o[1], T[2] - o[2]);
     if (!a || !b) return;
-    canvas.polygon(rgb(252, 252, 252), [tip, a, b]);
-    canvas.line(rgb(170, 180, 200), tip, a, 1); canvas.line(rgb(170, 180, 200), tip, b, 1);
-    canvas.polygon(rgb(120, 130, 150), [tip, a, b], 1);
+    canvas.polygon(rgb(252, 252, 252), [nose, a, b]);
+    canvas.line(rgb(170, 180, 200), nose, a, 1); canvas.line(rgb(170, 180, 200), nose, b, 1);
+    canvas.polygon(rgb(120, 130, 150), [nose, a, b], 1);
   };
   tri([-hy * 13, hx * 13, 0]); tri([0, 0, 13]);
-  canvas.circle(rgb(255, 214, 40), tip[0], tip[1], 7.5 * tip[2]);
-  canvas.circle(rgb(232, 84, 30), tip[0], tip[1], 4 * tip[2]);
+  const q = P(c, X, Y, Z); if (!q) return;
+  canvas.circle(rgb(255, 214, 40), q[0], q[1], 7.5 * q[2]);
+  canvas.circle(rgb(232, 84, 30), q[0], q[1], 4 * q[2]);
 }
 
 function drawLand(c, land) {
@@ -2059,6 +2067,28 @@ function drawLand(c, land) {
   canvas.text(ok ? "IN" : "OUT", 18 * k, p[0], p[1] + 26 * k, INK);
 }
 
+function drawOwnRacket(cam, pl, sn) {
+  const c = shifted(cam, sn.z), x = sn.x, h = GROUND - sn.y, a = racketAngle(sn.swing);
+  const at = k => [x + 30 + Math.cos(a) * k * 0.8, h + 62 - Math.sin(a) * k * 0.8, 74];
+  limb3(c, [x + 14, h + 40, 68], at(22), 7, rgb(236, 188, 148));
+  limb3(c, at(22), at(ARM - 15), 4, rgb(40, 40, 48));
+  ell3(c, at(ARM), [11 * Math.cos(a), -11 * Math.sin(a), 0], [0, 0, 11], rgb(190, 215, 230, 110), rgb(...pl.color), 2.5);
+}
+const isEyeView = (cam, S) => Math.hypot(cam.x - (S.p[0].x - 80), cam.y - (GROUND - S.p[0].y + EYE + 12), cam.z - S.p[0].z) < 110;
+
+// small court map so you always know where everyone is and where the shuttle will land
+function drawMap(S) {
+  const c = canvas, x0 = 1030, y0 = 78, w = 230, hh = 104;
+  const X = x => x0 + 8 + clamp(x / W, 0, 1) * (w - 16), Z = z => y0 + hh / 2 + clamp(z / MOVE_Z, -1, 1) * (hh / 2 - 8);
+  c.rect(rgb(8, 12, 22, 215), x0, y0, w, hh, 10);
+  c.rect(rgb(24, 150, 104), X(BACK_LINE), Z(-COURT_Z), X(W - BACK_LINE) - X(BACK_LINE), Z(COURT_Z) - Z(-COURT_Z));
+  c.rect(WHITE, X(BACK_LINE), Z(-COURT_Z), X(W - BACK_LINE) - X(BACK_LINE), Z(COURT_Z) - Z(-COURT_Z), 0, 2);
+  c.line(WHITE, [X(NET_X), y0 + 6], [X(NET_X), y0 + hh - 6], 3);
+  if (S.aim) c.circle(GOLD, X(S.aim[0]), Z(S.aim[1]), 9, 3);
+  c.circle(rgb(...BLUE), X(S.p[0].x), Z(S.p[0].z), 7); c.circle(rgb(...RED), X(S.p[1].x), Z(S.p[1].z), 7);
+  c.circle(rgb(255, 140, 40), X(S.s.x), Z(S.s.z), 4.5);
+}
+
 function drawScene(cam, S, M) {
   prep(cam); drawRoom(cam);
   const shadow = (x, z, r, a) => ell3(cam, [x, 0.4, z], [r, 0, 0], [0, 0, r * 0.55], rgb(0, 0, 0, a));
@@ -2067,10 +2097,12 @@ function drawScene(cam, S, M) {
   if (S.aim) ell3(cam, [S.aim[0], 1, S.aim[1]], [30, 0, 0], [0, 0, 30], rgb(255, 204, 64, 60), GOLD, 3);   // where it will land
   const far = [], near = [];
   const add = (x, y, z, fn) => ((x < NET_X) === (cam.x < NET_X) ? near : far).push([toCam(cam, x, y, z)[0], fn]);
-  S.p.forEach((p, i) => add(p.x, 50, p.z, () => drawFigure(cam, M.players[i], p)));
+  const eyes = isEyeView(cam, S);
+  S.p.forEach((p, i) => { if (!(eyes && i === 0)) add(p.x, 50, p.z, () => drawFigure(cam, M.players[i], p)); });
   add(S.s.x, GROUND - S.s.y, S.s.z, () => drawShuttle(cam, S));
   const run = list => list.sort((a, b) => b[0] - a[0]).forEach(([d, fn]) => { if (d > NEAR) fn(); });
   run(far); drawNet(cam); run(near);
+  if (eyes) drawOwnRacket(cam, M.players[0], S.p[0]);
   if (S.land) drawLand(cam, S.land);
 }
 
@@ -2082,7 +2114,7 @@ function snapOf(m) {
 }
 function liveSnap(m) {
   const S = snapOf(m), sh = m.shuttle; S.trail = sh.trail;
-  if (m.state === "play" && sh.last === m.ai) {
+  if (m.state === "play") {
     const path = trajectory(sh);
     if (path.length) S.aim = [path[path.length - 1][0], sh.z + sh.vz * path.length];
   }
@@ -2187,8 +2219,9 @@ function syncMusic(a) {
   const want = a.cfg.music && a.sfx.enabled && a.sfx.audio && a.scene !== "paused" && a.scene !== "quit";
   if (want && !music) { music = a.sfx.play("music"); if (music) music.loop = true; }
   if (!want && music) { try { music.stop(); } catch (e) {} music = null; }
-  if (music) {                                       // a little softer in a rally so the hits stay clear
-    const level = a.scene === "playing" ? 0.7 : 1;
+  if (music) {                                       // quiet while you play, normal in replays and menus
+    const rally = a.scene === "playing" && a.match && a.match.state !== "matchover";
+    const level = rally ? 0.1 : 0.9;
     music._g.gain.setTargetAtTime(level, a.sfx.audio.currentTime, 0.25);
   }
 }
@@ -2200,7 +2233,8 @@ Sfx.prototype.unlock = function () {
   _unlock.call(this);
   if (this.audio && !this.recDest && this.audio.cr9yMnTm4NSzvG9rrwjM2ec8xZgh1cafXH8) this.recDest = this.audio.cr9yMnTm4NSzvG9rrwjM2ec8xZgh1cafXH8();
 };
-const VOL = { music: 0.9, whoosh: 0.6, impact: 0.9 };
+const VOL = { music: 0.9, whoosh: 0.6, impact: 0.9,
+              hit: 1.5, soft: 2.2, power: 1.4, smash: 1.3, swing: 2.4, net: 1.8, floor: 2 };   // rally sounds are boosted
 Sfx.prototype.play = function (name) {                      // same as before + goes into the recorded video
   if (!this.enabled || !this.sounds[name] || !this.audio) return null;
   const src = this.audio.createBufferSource(); src.buffer = choice(this.sounds[name]);
@@ -2245,7 +2279,7 @@ function render(S, cam, M, opt) {
   drawScene(cam, S, M);
   const rec = recOn && app.recSess;
   if (rec) grab("clean");                                   // video without any HUD
-  M.drawHud2(); M.drawOverlay();
+  M.drawHud2(); if (opt.live && app.view === "real") drawMap(S); M.drawOverlay();
   if (opt.badge) {
     canvas.rect(rgb(190, 36, 48, 235), 20, 76, 330, 34, 17); canvas.circle(WHITE, 40, 93, 6);
     canvas.text(opt.badge, 16, 56, 93, WHITE, "left");
@@ -2255,7 +2289,13 @@ function render(S, cam, M, opt) {
     canvas.text("P pause  •  F11 full screen  •  1 2 3 / V camera", 14, W - 20, 50, MUTED, "right");
     if (opt.live) { canvas.rect(rgb(8, 12, 22, 175), 0, 666, W, 54); M.drawShotChips(); }
   }
-  if (opt.skip) canvas.text(touchMode ? "Tap to skip" : "Tap or press SPACE to skip", 16, NET_X, 700, MUTED);
+  if (opt.skip) {
+    canvas.rect(rgb(0, 0, 0, 130), NET_X - 204, 596, 416, 112, 28);
+    canvas.rect(GOLD, NET_X - 210, 590, 420, 112, 28);
+    canvas.rect(WHITE, NET_X - 210, 590, 420, 112, 28, 4);
+    canvas.text("SKIP  \u25B6\u25B6", 52, NET_X, 633, INK);
+    canvas.text(touchMode ? "Tap anywhere" : "Tap or press SPACE", 20, NET_X, 678, INK);
+  }
 }
 Match.prototype.draw = function () {
   const S = liveSnap(this);
@@ -2291,7 +2331,7 @@ function replayTick(a) {
     rp.idx = Math.min(rp.frames.length - 1, rp.t * REPLAY_SPEED);
     rp.S = frameAt(rp.frames, rp.idx);
     const view = VIEWS[rp.seg];
-    rp.cam = camLerp(rp.cam, presetFor(view, rp.S), 0.1);
+    rp.cam = camLerp(rp.cam, presetFor(view, rp.S, true), 0.1);
     rp.label = `${view.toUpperCase()} VIEW  •  SLOW MOTION`;
     return;
   }
@@ -2301,7 +2341,7 @@ function replayTick(a) {
   else if (t <= P1 + P2) spd = 3 / P2;
   else spd = 0.04 + 0.96 * ease((t - P1 - P2) / P3);
   rp.idx = Math.min(rp.frames.length - 1, rp.idx + spd);
-  const S = rp.S = frameAt(rp.frames, rp.idx), base = presetFor(a.view, S);
+  const S = rp.S = frameAt(rp.frames, rp.idx), base = presetFor(a.view, S, true);
   const pl = m.players[rp.who], d = pl.dir, hx = S.p[rp.who].x, hy = GROUND - S.p[rp.who].y + 76, hz = S.p[rp.who].z;
   const close = (ang, R, f) => lookAt(hx + d * R * Math.cos(ang), hy + 6, hz + Math.sin(ang) * R, hx, hy, hz, f);
   if (t <= P1) rp.cam = camLerp(base, close(0.45, 220, 760), ease(t / P1));
@@ -2320,7 +2360,7 @@ App.prototype.update = function () {
   _update.call(this);
   const m = this.match; if (!m) return;
   if (this.scene === "playing" || this.scene === "paused") {
-    const t = presetFor(this.view, snapOf(m)); this.camCur = this.camCur ? camLerp(this.camCur, t, 0.12) : t;
+    const t = presetFor(this.view, snapOf(m)); this.camCur = this.camCur ? camLerp(this.camCur, t, this.view === "real" ? 0.3 : 0.12) : t;
   }
   const s = this.recSess;
   if (s) {
