@@ -838,7 +838,7 @@ class Brain {
       const move = this.walkTo(me.home), side = this.walkZ(0);
       if (match.players[match.server] === me) {
         this.serveTimer += 1;
-        if (this.serveTimer > 70 && me.onGround && move === 0 && side === 0) {
+        if (this.serveTimer > 90 && me.onGround && move === 0 && side === 0) {
           this.serveTimer = 0;
           return command(0, false, true, "medium");
         }
@@ -1027,7 +1027,7 @@ class Match {
       this.timer = 200;
     } else {
       this.state = "point";
-      this.timer = 80;
+      this.timer = 150;
     }
   }
 
@@ -1396,7 +1396,7 @@ class Menu {
 
 const HELP_LINES = [
   ["CONTROLS", true],
-  ["Arrow keys: move (matches the camera)      W or J: jump      SPACE: hit and serve", false],
+  ["Arrow keys: move (matches the camera)    W or J: jump    SPACE: hit and serve    R: replay", false],
   ["SPACE alone = MEDIUM shot      Hold A + SPACE = POWER shot (SMASH if you are in the air)", false],
   ["Hold S + SPACE = NET SHOT      Hold D + SPACE = LOB (high and deep)", false],
   ["P or ESC: pause / resume      F11 or F: full screen", false],
@@ -1620,8 +1620,8 @@ class App {
     const axis = (plus, minus, v) => (k.has(plus) || v > MOVE_PULL ? 1 : 0) - (k.has(minus) || v < -MOVE_PULL ? 1 : 0);
     const right = axis("ArrowRight", "ArrowLeft", this.stick.x);
     const up = axis("ArrowUp", "ArrowDown", -this.stick.y);
-    // side view: left/right = back/forward. real and top view: up/down = forward/back
-    const side = this.view === "side";
+    // side and top view: left/right = back/forward. real view: up/down = forward/back
+    const side = this.view !== "real";
     const move = side ? right : up, across = side ? -up : right;
     const jump = k.has("KeyW") || k.has("KeyJ") || held.has("jump") || this.jumpTap;
     this.jumpTap = false;
@@ -1911,8 +1911,8 @@ function presetFor(view, S, replay = false) {
     const high = clamp(GROUND - S.s.y - 150, 0, 420);                  // the eyes follow a high shuttle
     return lookAt(hx - 80, up + EYE + 12, hz, hx + 480, 25 + up * 0.6 + high * 0.5, hz * 0.55 + (S.s.z - hz) * 0.3, 560);
   }
-  if (view === "top")  return lookAt(-700, 800, 0, 595, 0, 0, 1134);     // high, whole court
-  return lookAt(640, 600, 1010, 640, 75, 0, 930);                          // side, a little from above
+  if (view === "top")  return lookAt(640, 1066, 431, 640, 0, -35, 1107);     // high, whole court
+  return lookAt(640, 708, 906, 640, 0, -125, 1012);                          // side, a little from above
 }
 
 // ------------------------------------------------------------ 3D drawing helpers
@@ -2104,6 +2104,12 @@ function drawScene(cam, S, M) {
   run(far); drawNet(cam); run(near);
   if (eyes) drawOwnRacket(cam, M.players[0], S.p[0]);
   if (S.land) drawLand(cam, S.land);
+  const q = P(cam, S.s.x, GROUND - S.s.y, S.s.z);
+  if (q && q[1] < 95) {
+    const x = clamp(q[0], 30, W - 30);
+    canvas.polygon(GOLD, [[x, 94], [x - 15, 118], [x + 15, 118]]);
+    canvas.circle(rgb(232, 84, 30), x, 128, 7);
+  }
 }
 
 // ------------------------------------------------------------ snapshots (for live drawing and replays)
@@ -2304,18 +2310,27 @@ Match.prototype.draw = function () {
 };
 
 // ------------------------------------------------------------ replays
+const REPLAY_BTN = { x: NET_X - 150, y: 180, w: 300, h: 60 };
+const canReplay = a => !!(a.cfg.replay && a.last && a.last.m === a.match && a.scene === "playing" && a.match.state !== "play");
+function drawReplayButton(y) {
+  const b = REPLAY_BTN;
+  canvas.rect(rgb(0, 0, 0, 120), b.x + 4, y + 6, b.w, b.h, 30);
+  canvas.rect(rgb(190, 36, 48), b.x, y, b.w, b.h, 30);
+  canvas.rect(GOLD, b.x, y, b.w, b.h, 30, 3);
+  canvas.text(touchMode ? "\u25B6  REPLAY" : "\u25B6  REPLAY  (R)", 28, NET_X, y + b.h / 2 + 1);
+}
 function startReplay(a) {
-  const m = a.match, n = m.rec.length, S0 = liveSnap(m);
+  const m = a.match, src = a.last, n = src.rec.length, S0 = liveSnap(m);
   const rp = { t: 0, seg: 0, idx: 0, hold: 0, S: S0, label: "", cam: a.camCur ? Object.assign({}, a.camCur) : presetFor(a.view, S0) };
-  const lh = m.lastHit, hl = lh ? lh.abs - m.recBase : -1;
+  const lh = src.lastHit, hl = lh ? lh.abs - src.recBase : -1;
   if (lh && lh.kind === "smash" && hl >= 0 && hl < n && hl > n - 120) {      // decisive jump smash -> cinematic
     const s0 = Math.max(0, hl - 45), e = Math.min(n, hl + 110);
-    rp.type = "cine"; rp.frames = m.rec.slice(s0, e); rp.hf = hl - s0; rp.who = lh.who; rp.label = "JUMP SMASH  •  REPLAY";
-  } else { rp.type = "normal"; rp.frames = m.rec.slice(-REPLAY_FRAMES); }
+    rp.type = "cine"; rp.frames = src.rec.slice(s0, e); rp.hf = hl - s0; rp.who = lh.who; rp.label = "JUMP SMASH  •  REPLAY";
+  } else { rp.type = "normal"; rp.frames = src.rec.slice(-REPLAY_FRAMES); }
   a.sfx.play("whoosh"); a.clearPad(); a.rp = rp; a.scene = "replay";
 }
 function endReplay(a) {
-  a.match.replayed = true;
+  a.swingWait = 0; a.keys.clear();
   if (a.rp) a.camCur = a.rp.cam;
   a.rp = null; a.scene = "playing";
 }
@@ -2366,11 +2381,12 @@ App.prototype.update = function () {
   if (s) {
     recOn = (this.scene === "playing" && m.state !== "matchover") || this.scene === "replay";
     setRecActive(s, recOn);
-    if (this.scene === "playing" && m.state === "matchover" && m.replayed) finishRec(this, true);
+    if (this.scene === "playing" && m.state === "matchover" && m.endTicks >= 90) finishRec(this, true);
     else if (!["playing", "paused", "replay", "videos"].includes(this.scene)) finishRec(this, false);
   }
   if (this.scene === "playing" && m.state !== "serve" && m.state !== "play" && !m.replayed && m.endTicks >= 40) {
-    if (this.cfg.replay && m.rec.length > 20) startReplay(this); else m.replayed = true;
+    m.replayed = true;                                  // keep this rally; it plays only if asked for
+    if (this.cfg.replay && m.rec.length > 20) this.last = { m, rec: m.rec.slice(), recBase: m.recBase, lastHit: m.lastHit };
   }
 };
 const _startMatch = App.prototype.startMatch;
@@ -2384,6 +2400,7 @@ App.prototype.setView = function (v) { if (VIEWS.includes(v) && v !== this.view)
 const _keyDown = App.prototype.keyDown;
 App.prototype.keyDown = function (code) {
   if (this.scene === "replay") { endReplay(this); return; }
+  if (code === "KeyR" && canReplay(this)) { startReplay(this); return; }
   if (this.scene === "videos" && code === "Escape") { this.scene = this.videoBack || "menu"; return; }
   if (this.scene === "playing" || this.scene === "paused") {
     const i = { Digit1: 0, Digit2: 1, Digit3: 2, Numpad1: 0, Numpad2: 1, Numpad3: 2 }[code];
@@ -2393,7 +2410,14 @@ App.prototype.keyDown = function (code) {
   return _keyDown.call(this, code);
 };
 const _mouseDown = App.prototype.mouseDown;
-App.prototype.mouseDown = function (x, y) { if (this.scene === "replay") { endReplay(this); return; } return _mouseDown.call(this, x, y); };
+App.prototype.mouseDown = function (x, y) {
+  if (this.scene === "replay") { endReplay(this); return; }
+  if (canReplay(this)) {
+    const [wx, wy] = canvas.toWorld(x, y), b = REPLAY_BTN, top = this.match.state === "matchover" ? 640 : b.y;
+    if (wx >= b.x && wx <= b.x + b.w && wy >= top && wy <= top + b.h) { startReplay(this); return; }
+  }
+  return _mouseDown.call(this, x, y);
+};
 const _activeMenu = App.prototype.activeMenu;
 App.prototype.activeMenu = function () { return this.scene === "videos" ? this.videoMenu : _activeMenu.call(this); };
 const _draw = App.prototype.draw;
@@ -2411,6 +2435,7 @@ App.prototype.draw = function () {
     return;
   }
   _draw.call(this);
+  if (canReplay(this)) drawReplayButton(this.match.state === "matchover" ? 640 : REPLAY_BTN.y);
 };
 App.prototype.openVideos = function (back) {
   this.videoBack = back;
@@ -2447,7 +2472,7 @@ const musicBtn = button(() => `Music:  < ${app.cfg.music ? "ON" : "OFF"} >`, () 
 app.pauseMenu.buttons.splice(2, 0, musicBtn);
 const sm = app.settingsMenu.buttons;
 sm.splice(sm.length - 1, 0, musicBtn,
-  button(() => `Replays:  < ${app.cfg.replay ? "ON" : "OFF"} >`, () => { app.cfg.replay = !app.cfg.replay; }, true),
+  button(() => `Replay button:  < ${app.cfg.replay ? "ON" : "OFF"} >`, () => { app.cfg.replay = !app.cfg.replay; }, true),
   button(() => `Record videos:  < ${app.cfg.record ? "ON" : "OFF"} >`, () => { app.cfg.record = !app.cfg.record; }, true));
 app.mainMenu.buttons.splice(4, 0, button("Match Videos (Download)", () => app.openVideos("menu")));
 app.overMenu.buttons.splice(1, 0, button("Download Match Videos", () => app.openVideos("playing")));
