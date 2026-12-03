@@ -40,8 +40,11 @@
   #hit.on { background: #ffcc40 !important; }
   #power { right: calc(16px + var(--b) * 1.25 + env(safe-area-inset-right)); bottom: calc(8px + env(safe-area-inset-bottom)); }
   #lob   { right: calc(8px + var(--b) * .12 + env(safe-area-inset-right)); bottom: calc(16px + var(--b) * 1.25 + env(safe-area-inset-bottom)); }
+  #jump  { right: calc(24px + var(--b) * 2.25 + env(safe-area-inset-right)); bottom: calc(8px + env(safe-area-inset-bottom));
+           background: rgba(24, 150, 104, .85) !important; }
+  #jump.on { background: #ffcc40 !important; }
   #netb  { right: calc(16px + var(--b) * 1.25 + env(safe-area-inset-right)); bottom: calc(16px + var(--b) * 1.05 + env(safe-area-inset-bottom)); }
-  /* joystick: drag right = forward, left = back, up = jump */
+  /* joystick: moves in every direction, matched to the camera view */
   #stick { position: fixed; z-index: 2; width: var(--j); height: var(--j); touch-action: none;
            left: calc(8px + env(safe-area-inset-left)); bottom: calc(8px + env(safe-area-inset-bottom)); }
   #stick svg { display: block; width: 100%; height: 100%; pointer-events: none; }
@@ -58,7 +61,7 @@
 
 <button id="escBtn" type="button" tabindex="-1" hidden></button>
 <div id="pad" hidden>
-  <div id="stick" role="application" aria-label="Joystick: move and jump">
+  <div id="stick" role="application" aria-label="Joystick: move">
     <svg viewBox="0 0 100 100">
       <circle cx="50" cy="50" r="48" fill="rgba(120,150,110,.25)" stroke="rgba(236,242,230,.9)" stroke-width="3"/>
       <circle cx="50" cy="50" r="38" fill="none" stroke="rgba(236,242,230,.55)" stroke-width="5"/>
@@ -70,6 +73,7 @@
     </svg>
   </div>
   <button id="hit" type="button">HIT</button>
+  <button id="jump" type="button">JUMP</button>
   <button id="power" class="shot" type="button">POWER</button>
   <button id="lob" class="shot" type="button">LOB</button>
   <button id="netb" class="shot" type="button">NET</button>
@@ -87,7 +91,7 @@
   BADMINTON PRO  -  singles match with real rules (you vs AI), FAIR PLAY edition
 
   CONTROLS
-    Left / Right arrows   : move             W or Up arrow : jump
+    Arrow keys            : move over the whole court (matches the camera)     W or J : jump
     SPACE                 : hit the shuttle  -> MEDIUM speed shot
     Hold A + SPACE        : POWER shot (hard and fast; in the air it becomes a SMASH)
     Hold S + SPACE        : NET SHOT (very soft, falls just over the net)
@@ -108,6 +112,9 @@ const FLOOR_END = 660;        // the court floor ends here, the control bar is b
 const BACK_LINE = 70;
 const SHORT_LINE = 85;
 const HALF_COURT = NET_X - BACK_LINE;
+const COURT_Z = 210;          // half of the court width (z = sideways)
+const MOVE_Z = 265;           // how far sideways a player may go
+const REACH_Z = 80;           // sideways reach of the racket
 
 // ---------------------------------------------------------------- shuttle physics
 const G = 0.28;
@@ -157,7 +164,8 @@ const RED = [232, 70, 78];
 const MUTED = rgb(160, 176, 208);
 
 // A command is what a player "presses" in one frame. Keyboard and AI both produce this.
-const command = (move, jump, swing, shot) => ({ move, jump, swing, shot });
+const command = (move, jump, swing, shot, side = 0) => ({ move, jump, swing, shot, side });
+const stepScale = (a, b) => a && b ? Math.SQRT1_2 : 1;        // diagonal is not faster
 const IDLE = command(0, false, false, "medium");
 
 // ---------------------------------------------------------------- helpers
@@ -523,7 +531,7 @@ function planShot(sh, p, kind, targetDepth) {
 }
 
 // exactly the same aiming and the same random error for both players
-function applyShot(sh, p, kind) {
+function applyShot(sh, p, kind, aim = 0) {
   let res = null;
   const startX = sh.x;
   const dist = (NET_X - sh.x) * p.dir;                 // how far in front of the net
@@ -542,6 +550,9 @@ function applyShot(sh, p, kind) {
     if (res) break;
   }
   [sh.vx, sh.vy] = res || [p.dir * 11, -13];
+  const flight = simulate(sh.x, sh.y, sh.vx, sh.vy);
+  const tz = (aim ? aim * 140 : uniform(-100, 100)) + gauss(0, 18);
+  sh.vz = flight ? (tz - sh.z) / flight[1] : 0;
   sh.last = p;
 }
 
@@ -567,6 +578,7 @@ class Player {
 
   reset() {
     this.x = this.home;
+    this.z = 0;
     this.y = GROUND;
     this.vy = 0;
     this.onGround = true;
@@ -607,9 +619,11 @@ class Player {
   update(cmd) {
     this.prevHead = this.swing > 0 ? this.head() : null;
     const [lo, hi] = this.limits;
-    const old = this.x;
-    this.x = clamp(this.x + clamp(cmd.move, -1, 1) * PLAYER_SPEED, lo, hi);
-    this.stride = this.x !== old ? this.stride + 0.38 : 0;
+    const old = this.x, oldZ = this.z;
+    const v = PLAYER_SPEED * stepScale(cmd.move, cmd.side);
+    this.x = clamp(this.x + clamp(cmd.move, -1, 1) * v, lo, hi);
+    this.z = clamp(this.z + clamp(cmd.side || 0, -1, 1) * v, -MOVE_Z, MOVE_Z);
+    this.stride = this.x !== old || this.z !== oldZ ? this.stride + 0.38 : 0;
     if (cmd.jump && this.onGround) {
       this.vy = -JUMP_SPEED;
       this.onGround = false;
@@ -694,12 +708,14 @@ class Player {
 
 class Shuttle {
   constructor() {
-    this.x = this.y = this.vx = this.vy = 0;
+    this.x = this.y = this.vx = this.vy = this.z = this.vz = 0;
     this.last = null;
     this.trail = [];
   }
 
-  hold(x, y) {
+  hold(x, y, z = 0) {
+    this.z = z;
+    this.vz = 0;
     this.x = x;
     this.y = y;
     this.vx = this.vy = 0;
@@ -708,7 +724,8 @@ class Shuttle {
 
   step() {
     [this.x, this.y, this.vx, this.vy] = advance(this.x, this.y, this.vx, this.vy);
-    this.trail.push([this.x, this.y]);
+    this.z += this.vz;
+    this.trail.push([this.x, this.y, this.z]);
     if (this.trail.length > 14) this.trail.shift();
   }
 
@@ -771,6 +788,16 @@ class Brain {
     return dx > 0 ? 1 : -1;
   }
 
+  walkZ(tz) {
+    const dz = clamp(tz, -MOVE_Z, MOVE_Z) - this.me.z;
+    if (Math.abs(dz) <= PLAYER_SPEED * 0.6) return 0;
+    return dz > 0 ? 1 : -1;
+  }
+
+  go(tx, tz, shot, jump = false, swing = false) {
+    return command(this.walkTo(tx), jump, swing, shot, this.walkZ(tz));
+  }
+
   chooseShot() {
     if (Math.random() > this.lv.smart) return choice(["medium", "clear", "net", "power"]);
     if (!this.me.onGround) return "power";                  // smash
@@ -782,12 +809,14 @@ class Brain {
   }
 
   // would a swing started now touch the shuttle? uses the same racket as the human
-  contactFrame(path, move) {
+  contactFrame(path, move, side, sh) {
     const me = this.me;
     const [lo, hi] = me.limits;
-    let { x, y, vy } = me;
+    let { x, y, z, vy } = me;
+    const v = PLAYER_SPEED * stepScale(move, side);
     for (let i = 0; i < Math.min(SWING_FRAMES, path.length); i++) {
-      x = clamp(x + move * PLAYER_SPEED, lo, hi);
+      x = clamp(x + move * v, lo, hi);
+      z = clamp(z + side * v, -MOVE_Z, MOVE_Z);
       vy += PLAYER_GRAVITY;
       y += vy;
       if (y >= GROUND) { y = GROUND; vy = 0; }
@@ -795,6 +824,7 @@ class Brain {
       const hx = x + me.dir * Math.cos(a) * ARM;
       const hy = y - SHOULDER + Math.sin(a) * ARM;
       const [sx, sy] = path[i];
+      if (Math.abs(sh.z + sh.vz * (i + 1) - z) > REACH_Z - 12) continue;
       const dist = Math.hypot(sx - hx, sy - hy);
       if (dist < REACH && (sx - NET_X) * me.dir > 4) return null;   // would be a hit over the net
       if (dist < REACH - 8) return i;
@@ -805,19 +835,19 @@ class Brain {
   think(match) {
     const me = this.me, sh = match.shuttle;
     if (match.state === "serve") {
-      const move = this.walkTo(me.home);
+      const move = this.walkTo(me.home), side = this.walkZ(0);
       if (match.players[match.server] === me) {
         this.serveTimer += 1;
-        if (this.serveTimer > 70 && me.onGround && move === 0) {
+        if (this.serveTimer > 70 && me.onGround && move === 0 && side === 0) {
           this.serveTimer = 0;
           return command(0, false, true, "medium");
         }
       }
-      return command(move, false, false, "medium");
+      return command(move, false, false, "medium", side);
     }
 
     if (sh.last !== this.opp) {                              // my own shot is flying: recover
-      return command(this.walkTo(me.home), false, false, this.shot);
+      return this.go(me.home, 0, this.shot);
     }
     if (this.seen !== match.hitId) this.notice(match.hitId);
     if (this.wait > 0) {                                     // human-like reaction time
@@ -829,9 +859,10 @@ class Brain {
     const landing = path[path.length - 1][0];
     const judged = landing + this.bias * 0.5 * Math.min(1, path.length / 50);
     const depth = (judged - NET_X) * -me.dir;                // how deep on my side it will land
-    let wanted = depth > -10 && inLines(judged);
+    const landZ = sh.z + sh.vz * path.length;
+    let wanted = depth > -10 && inLines(judged) && Math.abs(landZ + this.bias * 0.25) <= COURT_Z + 5;
     if (match.serveLive && depth < SHORT_LINE - 12) wanted = false;   // let a short serve drop
-    if (!wanted) return command(this.walkTo(me.home), false, false, this.shot);
+    if (!wanted) return this.go(me.home, 0, this.shot);
 
     // choose where to meet the shuttle
     const contactY = GROUND - (this.jumpPlan ? 215 : 115);
@@ -840,19 +871,20 @@ class Brain {
       const [x, y, vy] = path[i];
       if ((x - NET_X) * me.dir > -12 || vy <= 0 || y < contactY) continue;
       meet = [i, x, y];
-      if (Math.abs(x - me.dir * CONTACT_OFFSET - me.x) <= PLAYER_SPEED * (i + 6)) break;
+      if (Math.hypot(x - me.dir * CONTACT_OFFSET - me.x, sh.z + sh.vz * (i + 1) - me.z) <= PLAYER_SPEED * (i + 6)) break;
     }
     if (meet === null) meet = [path.length - 1, landing, GROUND];
     const [frames, mx, my] = meet;
     const error = this.bias * clamp(frames / 40, 0.2, 1.0);  // judgement improves as it gets closer
     const target = mx - me.dir * CONTACT_OFFSET + error;
-    const move = this.walkTo(target);
+    const targetZ = sh.z + sh.vz * (frames + 1) + error * 0.4;
+    const move = this.walkTo(target), side = this.walkZ(targetZ);
 
     const jump = this.jumpPlan && me.onGround && frames >= 12 && frames <= 22 &&
-                 my < GROUND - 150 && Math.abs(target - me.x) < 60;
+                 my < GROUND - 150 && Math.abs(target - me.x) < 60 && Math.abs(targetZ - me.z) < 60;
 
     let swing = false;
-    if (me.swing === 0 && me.cooldown === 0 && this.contactFrame(path, move) !== null) {
+    if (me.swing === 0 && me.cooldown === 0 && this.contactFrame(path, move, side, sh) !== null) {
       if (this.hesitate > 0) {
         this.hesitate -= 1;
       } else {
@@ -860,7 +892,7 @@ class Brain {
         this.shot = this.chooseShot();
       }
     }
-    return command(move, jump, swing, this.shot);
+    return command(move, jump, swing, this.shot, side);
   }
 }
 
@@ -958,7 +990,7 @@ class Match {
 
   holdShuttle() {
     const sp = this.players[this.server];
-    this.shuttle.hold(sp.x + sp.dir * 34, sp.y - 48);
+    this.shuttle.hold(sp.x + sp.dir * 34, sp.y - 48, sp.z);
   }
 
   // ---------------------------------------------------------- scoring
@@ -1031,23 +1063,30 @@ class Match {
     if (Math.abs(p.x - NET_X) < SHORT_LINE) {
       return this.fault(p, "Service fault: in front of the short service line.");
     }
-    applyShot(this.shuttle, p, "serve");
+    applyShot(this.shuttle, p, "serve", this.aimOf(p));
     this.afterHit(p, "serve");
     this.state = "play";
     this.serveLive = true;
+  }
+
+  // sideways aim: you steer with the direction you hold; the AI aims away from you when it plays smart
+  aimOf(p) {
+    if (p === this.human) return this.humanSide || 0;
+    return Math.random() < this.level.smart ? (this.human.z > 0 ? -1 : 1) : 0;
   }
 
   tryHit(p, shot, old) {
     const sh = this.shuttle;
     if (p.swing <= 0 || p.hitDone || sh.last === p) return;
     const t = p.touchPoint(old, [sh.x, sh.y]);
-    if (t === null) return;
+    if (t === null || Math.abs(sh.z - sh.vz * (1 - t) - p.z) > REACH_Z) return;
     p.hitDone = true;
     sh.x = old[0] + (sh.x - old[0]) * t;                    // the shot starts where they met
     sh.y = old[1] + (sh.y - old[1]) * t;
+    sh.z -= sh.vz * (1 - t);
     if ((sh.x - NET_X) * p.dir > 8) return this.fault(p, "Fault: hit the shuttle over the net.");
     const kind = shot === "power" && !p.onGround ? "smash" : shot;    // power shot in the air
-    applyShot(sh, p, kind);
+    applyShot(sh, p, kind, this.aimOf(p));
     this.afterHit(p, kind);
     if (this.serveLive && p !== this.players[this.server]) this.serveLive = false;
   }
@@ -1058,27 +1097,28 @@ class Match {
     x = clamp(x, 0, W);
     sh.x = x;
     const server = this.players[this.server];
+    const wide = Math.abs(sh.z) > COURT_Z + 5;
     if (this.serveLive) {
       const td = (x - NET_X) * server.dir;
-      this.land = [x, false];
+      this.land = [x, false, sh.z];
       if (td < 0) this.fault(server, "Service fault: did not cross the net.");
       else if (td < SHORT_LINE - 5) this.fault(server, "Service fault: short of the service line.");
-      else if (!inLines(x)) this.fault(server, "Service fault: outside the back line.");
+      else if (!inLines(x) || wide) this.fault(server, "Service fault: outside the court.");
       else {
-        this.land = [x, true];
+        this.land = [x, true, sh.z];
         this.stats[this.server].aces += 1;
         this.pointTo(this.server, "Service winner, no return.");
       }
       return;
     }
-    if (!inLines(x)) {
-      this.land = [x, false];
+    if (!inLines(x) || wide) {
+      this.land = [x, false, sh.z];
       const found = this.players.indexOf(sh.last);
       const lastIdx = found >= 0 ? found : this.server;
       this.pointTo(1 - lastIdx, "OUT! Landed outside the line.", lastIdx);
       return;
     }
-    this.land = [x, true];
+    this.land = [x, true, sh.z];
     const loser = x < NET_X ? 0 : 1;                        // human always stands on the left
     this.pointTo(1 - loser, "IN! The shuttle hit the floor.");
   }
@@ -1094,6 +1134,7 @@ class Match {
   update(humanCmd) {
     const sh = this.shuttle;
     this.curShot = humanCmd.shot;
+    this.humanSide = humanCmd.side;
     if (this.state !== "serve" && this.state !== "play") {
       for (const p of this.players) p.update(IDLE);
       if (this.state !== "matchover") this.tickTimers();
@@ -1153,10 +1194,12 @@ class Match {
       sh.y = NET_TOP - r;
       sh.vx *= 0.3;
       sh.vy = -Math.abs(sh.vy) * 0.25;
+      sh.vz *= 0.3;
     } else {                                                // into the net
       sh.x = NET_X + side * (edge + 1);
       sh.y = y;
       sh.vx = -sh.vx * 0.2;
+      sh.vz *= 0.2;
     }
   }
 
@@ -1233,7 +1276,7 @@ class Match {
       c.rect(active ? GOLD : rgb(26, 40, 74), x, 673, 140, 34, 10);
       c.text(k ? `${k}  ${label}` : label, 17, x + 70, 691, active ? INK : rgb(215, 226, 248));
     });
-    c.text("← → move    W jump", 16, 40, 691, MUTED, "left");
+    c.text("Arrows move    W/J jump", 16, 40, 691, MUTED, "left");
     c.text("SPACE hit / serve", 16, W - 40, 691, MUTED, "right");
   }
 
@@ -1353,7 +1396,7 @@ class Menu {
 
 const HELP_LINES = [
   ["CONTROLS", true],
-  ["Left / Right arrows: move      W or Up: jump      SPACE: hit the shuttle and serve", false],
+  ["Arrow keys: move (matches the camera)      W or J: jump      SPACE: hit and serve", false],
   ["SPACE alone = MEDIUM shot      Hold A + SPACE = POWER shot (SMASH if you are in the air)", false],
   ["Hold S + SPACE = NET SHOT      Hold D + SPACE = LOB (high and deep)", false],
   ["P or ESC: pause / resume      F11 or F: full screen", false],
@@ -1371,7 +1414,7 @@ const HELP_LINES = [
 
 const TOUCH_HELP_LINES = [
   ["CONTROLS", true],
-  ["Left thumb joystick:  right = forward,  left = back,  up = jump", false],
+  ["Left thumb joystick: move anywhere (matches the camera)      JUMP button: jump", false],
   ["Right thumb:  HIT (medium shot and serve)", false],
   ["POWER = hard shot (SMASH in the air)    NET = soft drop    LOB = high and deep", false],
   ["PAUSE button (top right): pause / resume", false],
@@ -1379,7 +1422,7 @@ const TOUCH_HELP_LINES = [
 ];
 
 // how far the joystick must be dragged (share of its radius)
-const MOVE_PULL = 0.22, JUMP_PULL = -0.5;
+const MOVE_PULL = 0.3;
 
 // ===================================================================== application
 class App {
@@ -1469,6 +1512,7 @@ class App {
     this.pad.set(id, name);
     if (this.scene !== "playing") return;
     const shot = { hit: "medium", power: "power", netb: "net", lob: "clear" }[name];
+    if (name === "jump") this.jumpTap = true;
     if (shot) {                                             // one tap = choose the shot AND swing
       this.padShot = shot;
       this.swingWait = SWING_MEMORY;
@@ -1476,7 +1520,6 @@ class App {
   }
 
   moveStick(x, y) {
-    if (y < JUMP_PULL && this.stick.y >= JUMP_PULL) this.jumpTap = true;   // a quick flick still jumps
     this.stick.x = x;
     this.stick.y = y;
   }
@@ -1574,12 +1617,16 @@ class App {
     if (this.scene !== "playing") return;
     const k = this.keys;
     const held = new Set(this.pad.values());
-    const move = (k.has("ArrowRight") || this.stick.x > MOVE_PULL ? 1 : 0) -
-                 (k.has("ArrowLeft") || this.stick.x < -MOVE_PULL ? 1 : 0);
-    const jump = k.has("KeyW") || k.has("ArrowUp") || this.stick.y < JUMP_PULL || this.jumpTap;
+    const axis = (plus, minus, v) => (k.has(plus) || v > MOVE_PULL ? 1 : 0) - (k.has(minus) || v < -MOVE_PULL ? 1 : 0);
+    const right = axis("ArrowRight", "ArrowLeft", this.stick.x);
+    const up = axis("ArrowUp", "ArrowDown", -this.stick.y);
+    // side view: left/right = back/forward. real and top view: up/down = forward/back
+    const side = this.view === "side";
+    const move = side ? right : up, across = side ? -up : right;
+    const jump = k.has("KeyW") || k.has("KeyJ") || held.has("jump") || this.jumpTap;
     this.jumpTap = false;
     const shot = k.has("KeyA") ? "power" : k.has("KeyS") ? "net" : k.has("KeyD") ? "clear" : this.padShot;
-    this.match.update(command(move, jump, this.swingWait > 0, shot));
+    this.match.update(command(move, jump, this.swingWait > 0, shot, across));
     if (this.match.human.swing === SWING_FRAMES || !["serve", "play"].includes(this.match.state)) {
       this.swingWait = 0;                                   // the swing has started
     } else {
@@ -1831,7 +1878,7 @@ const VIEWS = ["real", "top", "side"];
 const REPLAY_FRAMES = 96, REPLAY_SPEED = 0.4, REC_MAX = 700;
 const RW = 1280, RH = 720, REC_FPS = 30, REC_BPS = 5000000;      // recorded video: 1280x720 HD
 const CX = W / 2, CY = H / 2, NEAR = 6, TAU = Math.PI * 2;
-const COURT_Z = 210, WALL_Z = 760, WALL_X0 = -520, WALL_X1 = W + 520, WALL_H = 470;
+const WALL_Z = 760, WALL_X0 = -520, WALL_X1 = W + 520, WALL_H = 470;
 const ease = t => { t = clamp(t, 0, 1); return t * t * (3 - 2 * t); };
 
 // ------------------------------------------------------------ 3D camera
@@ -1857,8 +1904,8 @@ function P(c, X, Y, Z) { const v = toCam(c, X, Y, Z); return v[0] < NEAR ? null 
 
 // the three game cameras (Y is height above the floor, Z is sideways)
 function presetFor(view, S) {
-  const hx = S.p[0].x;
-  if (view === "real") return lookAt(hx - 235, 205, -110, hx + 520, 55, 0, 760);   // behind your shoulder
+  const hx = S.p[0].x, hz = S.p[0].z;
+  if (view === "real") return lookAt(hx - 430, 290, hz * 0.85, hx + 330, 30, hz * 0.4, 760);   // behind you
   if (view === "top")  return lookAt(-470, 660, 0, 600, -40, 0, 880);              // high, behind your baseline
   return lookAt(730, 216, 1200, 640, 216, 0, 1000);                                // from the side
 }
@@ -1918,7 +1965,10 @@ function drawRoom(c) {
   fillPoly(c, [[WALL_X0, 0, -WALL_Z], [WALL_X1, 0, -WALL_Z], [WALL_X1, 0, WALL_Z], [WALL_X0, 0, WALL_Z]], rgb(150, 84, 48));
   fillPoly(c, [[bl, 0, -cz], [br, 0, -cz], [br, 0, cz], [bl, 0, cz]], rgb(24, 150, 104));
   fillPoly(c, [[NET_X - SHORT_LINE, 0, -cz], [NET_X + SHORT_LINE, 0, -cz], [NET_X + SHORT_LINE, 0, cz], [NET_X - SHORT_LINE, 0, cz]], rgb(16, 112, 80));
-  const L = (a, b2) => line3(c, a, b2, WHITE, 4);
+  const L = (a, b) => {                                  // painted strips lying on the floor
+    const w = 3, x0 = Math.min(a[0], b[0]) - w, x1 = Math.max(a[0], b[0]) + w, z0 = Math.min(a[2], b[2]) - w, z1 = Math.max(a[2], b[2]) + w;
+    fillPoly(c, [[x0, 0, z0], [x1, 0, z0], [x1, 0, z1], [x0, 0, z1]], WHITE);
+  };
   L([bl, 0, -cz], [br, 0, -cz]); L([bl, 0, cz], [br, 0, cz]); L([bl, 0, -cz], [bl, 0, cz]); L([br, 0, -cz], [br, 0, cz]);
   for (const sx of [NET_X - SHORT_LINE, NET_X + SHORT_LINE]) L([sx, 0, -cz], [sx, 0, cz]);
   L([NET_X - SHORT_LINE, 0, 0], [bl, 0, 0]); L([NET_X + SHORT_LINE, 0, 0], [br, 0, 0]);
@@ -1934,7 +1984,8 @@ function drawNet(c) {
   for (const z of [-ZZ, ZZ]) line3(c, [X, 0, z], [X, T + 10, z], rgb(226, 232, 242), 7);
 }
 
-function drawFigure(c, pl, sn) {
+function drawFigure(cam, pl, sn) {
+  const c = shifted(cam, sn.z);
   const d = pl.dir, x = sn.x, h = GROUND - sn.y;
   const col = rgb(...pl.color), skin = rgb(236, 188, 148), skinB = rgb(196, 148, 114);
   const sw = Math.sin(sn.stride) * 12;
@@ -1975,16 +2026,18 @@ function drawFigure(c, pl, sn) {
   }
 }
 
+function shifted(cam, z) { const c = Object.assign({}, cam, { z: cam.z - z }); prep(c); return c; }
+
 function drawShuttle(c, S) {
   const sh = S.s, X = sh.x, Y = GROUND - sh.y, tr = S.trail || [];
   for (let i = 0; i < tr.length; i++) {
-    const p = P(c, tr[i][0], GROUND - tr[i][1], 0);
+    const p = P(c, tr[i][0], GROUND - tr[i][1], tr[i][2]);
     if (p) canvas.circle(rgb(120, 196, 255), p[0], p[1], (0.5 + 3.5 * i / Math.max(tr.length, 1)) * p[2]);
   }
-  const tip = P(c, X, Y, 0); if (!tip) return;
+  const Z = sh.z, tip = P(c, X, Y, Z); if (!tip) return;
   const sp = Math.hypot(sh.vx, sh.vy); let hx = 0, hy = -1;
   if (sp >= 0.5) { hx = sh.vx / sp; hy = -sh.vy / sp; }
-  const T = [X - hx * 26, Y - hy * 26, 0];
+  const T = [X - hx * 26, Y - hy * 26, Z];
   const tri = o => {
     const a = P(c, T[0] + o[0], T[1] + o[1], T[2] + o[2]), b = P(c, T[0] - o[0], T[1] - o[1], T[2] - o[2]);
     if (!a || !b) return;
@@ -1998,9 +2051,9 @@ function drawShuttle(c, S) {
 }
 
 function drawLand(c, land) {
-  const lx = land[0], ok = land[1], col = ok ? rgb(80, 255, 120) : rgb(255, 60, 60);
-  ell3(c, [lx, 1, 0], [22, 0, 0], [0, 0, 13], null, col, 3);
-  const p = P(c, lx, 0, 0); if (!p) return;
+  const lx = land[0], ok = land[1], lz = land[2] || 0, col = ok ? rgb(80, 255, 120) : rgb(255, 60, 60);
+  ell3(c, [lx, 1, lz], [22, 0, 0], [0, 0, 13], null, col, 3);
+  const p = P(c, lx, 0, lz); if (!p) return;
   const k = clamp(p[2], 0.7, 1.3);
   canvas.rect(col, p[0] - 28 * k, p[1] + 12 * k, 56 * k, 28 * k, 14 * k);
   canvas.text(ok ? "IN" : "OUT", 18 * k, p[0], p[1] + 26 * k, INK);
@@ -2008,32 +2061,40 @@ function drawLand(c, land) {
 
 function drawScene(cam, S, M) {
   prep(cam); drawRoom(cam);
-  const shadow = (x, r, a) => ell3(cam, [x, 0.4, 0], [r, 0, 0], [0, 0, r * 0.55], rgb(0, 0, 0, a));
-  S.p.forEach(p => shadow(p.x, 30 * clamp(1 - (GROUND - p.y) / 300, 0.4, 1), 90));
-  const hh = clamp((GROUND - S.s.y) / 500, 0, 1); shadow(S.s.x, 15 - 9 * hh, 150 - 80 * hh);
-  const dep = (x, y) => toCam(cam, x, y, 0)[0], L = [];
-  L.push([dep(NET_X, 80), () => drawNet(cam)]);
-  S.p.forEach((p, i) => L.push([dep(p.x, 50), () => drawFigure(cam, M.players[i], p)]));
-  L.push([dep(S.s.x, GROUND - S.s.y), () => drawShuttle(cam, S)]);
-  L.sort((a, b) => b[0] - a[0]);
-  for (const [d, fn] of L) if (d > NEAR) fn();
+  const shadow = (x, z, r, a) => ell3(cam, [x, 0.4, z], [r, 0, 0], [0, 0, r * 0.55], rgb(0, 0, 0, a));
+  S.p.forEach(p => shadow(p.x, p.z, 30 * clamp(1 - (GROUND - p.y) / 300, 0.4, 1), 90));
+  const hh = clamp((GROUND - S.s.y) / 500, 0, 1); shadow(S.s.x, S.s.z, 15 - 9 * hh, 150 - 80 * hh);
+  if (S.aim) ell3(cam, [S.aim[0], 1, S.aim[1]], [30, 0, 0], [0, 0, 30], rgb(255, 204, 64, 60), GOLD, 3);   // where it will land
+  const far = [], near = [];
+  const add = (x, y, z, fn) => ((x < NET_X) === (cam.x < NET_X) ? near : far).push([toCam(cam, x, y, z)[0], fn]);
+  S.p.forEach((p, i) => add(p.x, 50, p.z, () => drawFigure(cam, M.players[i], p)));
+  add(S.s.x, GROUND - S.s.y, S.s.z, () => drawShuttle(cam, S));
+  const run = list => list.sort((a, b) => b[0] - a[0]).forEach(([d, fn]) => { if (d > NEAR) fn(); });
+  run(far); drawNet(cam); run(near);
   if (S.land) drawLand(cam, S.land);
 }
 
 // ------------------------------------------------------------ snapshots (for live drawing and replays)
 function snapOf(m) {
   const sh = m.shuttle;
-  return { p: m.players.map(p => ({ x: p.x, y: p.y, swing: p.swing, stride: p.stride, onGround: p.onGround })),
-           s: { x: sh.x, y: sh.y, vx: sh.vx, vy: sh.vy }, land: m.land };
+  return { p: m.players.map(p => ({ x: p.x, y: p.y, z: p.z, swing: p.swing, stride: p.stride, onGround: p.onGround })),
+           s: { x: sh.x, y: sh.y, z: sh.z, vx: sh.vx, vy: sh.vy }, land: m.land };
 }
-function liveSnap(m) { const S = snapOf(m); S.trail = m.shuttle.trail; return S; }
+function liveSnap(m) {
+  const S = snapOf(m), sh = m.shuttle; S.trail = sh.trail;
+  if (m.state === "play" && sh.last === m.ai) {
+    const path = trajectory(sh);
+    if (path.length) S.aim = [path[path.length - 1][0], sh.z + sh.vz * path.length];
+  }
+  return S;
+}
 function frameAt(frames, idx) {
   const i = clamp(Math.floor(idx), 0, frames.length - 1), j = Math.min(frames.length - 1, i + 1), f = idx - Math.floor(idx);
   const a = frames[i], b = frames[j], L = (p, q) => p + (q - p) * f, trail = [];
-  for (let k = Math.max(0, i - 12); k <= i; k++) trail.push([frames[k].s.x, frames[k].s.y]);
-  return { p: [0, 1].map(n => ({ x: L(a.p[n].x, b.p[n].x), y: L(a.p[n].y, b.p[n].y), swing: a.p[n].swing,
+  for (let k = Math.max(0, i - 12); k <= i; k++) trail.push([frames[k].s.x, frames[k].s.y, frames[k].s.z]);
+  return { p: [0, 1].map(n => ({ x: L(a.p[n].x, b.p[n].x), y: L(a.p[n].y, b.p[n].y), z: L(a.p[n].z, b.p[n].z), swing: a.p[n].swing,
                                  stride: a.p[n].stride, onGround: a.p[n].onGround })),
-           s: { x: L(a.s.x, b.s.x), y: L(a.s.y, b.s.y), vx: a.s.vx, vy: a.s.vy }, trail, land: b.land || a.land };
+           s: { x: L(a.s.x, b.s.x), y: L(a.s.y, b.s.y), z: L(a.s.z, b.s.z), vx: a.s.vx, vy: a.s.vy }, trail, land: b.land || a.land };
 }
 
 // ------------------------------------------------------------ video recording
@@ -2089,23 +2150,57 @@ function saveRec(r, style) {
 }
 
 // ------------------------------------------------------------ sounds
+// upbeat looping music: drums, bass, chords and a melody (8 bars of 4 beats, 128 bpm)
+function makeMusic() {
+  const beat = 60 / 128, len = samples(beat * 32), out = new Float32Array(len);
+  const put = (b, data) => { const s = Math.floor(b * beat * RATE); for (let i = 0; i < data.length; i++) out[(s + i) % len] += data[i]; };
+  const hz = n => 440 * Math.pow(2, (n - 69) / 12);
+  const chords = [[60, 64, 67], [55, 59, 62], [57, 60, 64], [53, 57, 60]];          // C  G  Am  F
+  const tune = [[76, 79, 84, 79, 76, 79, 81, 79], [74, 79, 83, 79, 74, 79, 81, 83],
+                [76, 81, 84, 81, 76, 81, 83, 84], [77, 81, 84, 81, 79, 77, 76, 74]];
+  const kick = tone(120, 0.22, 0.75, 16, 45), hat = hiss(0.05, 0.3, 6000, 14000, 90);
+  const clap = hiss(0.14, 0.7, 900, 4500, 32);
+  for (let bar = 0; bar < 8; bar++) {
+    const c = chords[bar % 4], t = bar * 4;
+    for (let k = 0; k < 4; k++) { put(t + k, kick); put(t + k + 0.5, hat); if (k % 2) put(t + k, clap); }
+    for (let k = 0; k < 8; k++) put(t + k / 2, tone(hz(c[0] - 24 + (k % 2 ? 12 : 0)), beat * 0.45, 0.3, 6, null, 0.008));
+    for (const n of c) for (const k of [0.5, 1.5, 2.5, 3.5]) put(t + k, tone(hz(n), beat * 0.4, 0.08, 9, null, 0.01));
+    tune[bar % 4].forEach((n, k) => {
+      if (bar < 4 && k % 2) return;
+      put(t + k / 2, tone(hz(n), 0.4, 0.17, 8, null, 0.006));
+      put(t + k / 2, tone(hz(n) * 2, 0.25, 0.04, 14, null, 0.006));
+    });
+  }
+  for (let i = 0; i < len; i++) out[i] = Math.tanh(out[i] * 1.5) * 0.95;               // full, loud, no crackle
+  return out;
+}
 const _sb = window.soundBank;
 window.soundBank = () => {
-  const bank = _sb(), dur = 7, pulses = [];
-  for (let k = 0; k < 9; k++) pulses.push(at(k * 0.78, tone(58, 0.32, 0.22, 12, 40)));
-  bank.replayBg = [mix(tone(130.8, dur, 0.10, 0.12, null, 1.6), tone(196, dur, 0.07, 0.12, null, 1.8),
-                       tone(261.6, dur, 0.07, 0.1, null, 1.4), tone(329.6, dur, 0.05, 0.1, null, 2),
-                       tone(392, dur, 0.04, 0.1, null, 2.2), hiss(dur, 0.07, 250, 2400, 0, true), ...pulses)];
+  const bank = _sb();
+  bank.music = [makeMusic()];
   bank.whoosh = [mix(hiss(0.6, 0.55, 300, 5000, 0, true), tone(200, 0.6, 0.12, 2.5, 700))];
   bank.impact = [mix(tone(90, 0.6, 0.7, 7, 35), hiss(0.25, 0.7, 150, 3000, 14), tone(1200, 0.1, 0.2, 40))];
   return bank;
 };
+let music = null;
+function syncMusic(a) {
+  const want = a.cfg.music && a.sfx.enabled && a.sfx.audio && a.scene !== "paused" && a.scene !== "quit";
+  if (want && !music) { music = a.sfx.play("music"); if (music) music.loop = true; }
+  if (!want && music) { try { music.stop(); } catch (e) {} music = null; }
+  if (music) {                                       // a little softer in a rally so the hits stay clear
+    const level = a.scene === "playing" ? 0.7 : 1;
+    music._g.gain.setTargetAtTime(level, a.sfx.audio.currentTime, 0.25);
+  }
+}
+document.addEventListener("visibilitychange", () => {
+  const ac = app.sfx.audio; if (ac) { if (document.hidden) ac.suspend(); else ac.resume(); }
+});
 const _unlock = Sfx.prototype.unlock;
 Sfx.prototype.unlock = function () {
   _unlock.call(this);
   if (this.audio && !this.recDest && this.audio.cr9yMnTm4NSzvG9rrwjM2ec8xZgh1cafXH8) this.recDest = this.audio.cr9yMnTm4NSzvG9rrwjM2ec8xZgh1cafXH8();
 };
-const VOL = { replayBg: 0.55, whoosh: 0.6, impact: 0.9 };
+const VOL = { music: 0.9, whoosh: 0.6, impact: 0.9 };
 Sfx.prototype.play = function (name) {                      // same as before + goes into the recorded video
   if (!this.enabled || !this.sounds[name] || !this.audio) return null;
   const src = this.audio.createBufferSource(); src.buffer = choice(this.sounds[name]);
@@ -2113,11 +2208,6 @@ Sfx.prototype.play = function (name) {                      // same as before + 
   src.connect(g); g.connect(this.audio.destination); if (this.recDest) g.connect(this.recDest);
   src._g = g; src.start(); return src;
 };
-function stopBg(rp) {
-  const s = rp && rp.bg; if (!s) return;
-  try { const ac = app.sfx.audio; if (s._g) s._g.gain.setTargetAtTime(0, ac.currentTime, 0.2); s.stop(ac.currentTime + 0.8); } catch (e) {}
-}
-
 // ------------------------------------------------------------ Match: recording of every rally + new HUD
 const _startServe = Match.prototype.startServe;
 Match.prototype.startServe = function () {
@@ -2182,11 +2272,10 @@ function startReplay(a) {
     const s0 = Math.max(0, hl - 45), e = Math.min(n, hl + 110);
     rp.type = "cine"; rp.frames = m.rec.slice(s0, e); rp.hf = hl - s0; rp.who = lh.who; rp.label = "JUMP SMASH  •  REPLAY";
   } else { rp.type = "normal"; rp.frames = m.rec.slice(-REPLAY_FRAMES); }
-  rp.bg = a.sfx.play("replayBg"); if (rp.bg) rp.bg.loop = true;
   a.sfx.play("whoosh"); a.clearPad(); a.rp = rp; a.scene = "replay";
 }
 function endReplay(a) {
-  stopBg(a.rp); a.match.replayed = true;
+  a.match.replayed = true;
   if (a.rp) a.camCur = a.rp.cam;
   a.rp = null; a.scene = "playing";
 }
@@ -2213,8 +2302,8 @@ function replayTick(a) {
   else spd = 0.04 + 0.96 * ease((t - P1 - P2) / P3);
   rp.idx = Math.min(rp.frames.length - 1, rp.idx + spd);
   const S = rp.S = frameAt(rp.frames, rp.idx), base = presetFor(a.view, S);
-  const pl = m.players[rp.who], d = pl.dir, hx = S.p[rp.who].x, hy = GROUND - S.p[rp.who].y + 76;
-  const close = (ang, R, f) => lookAt(hx + d * R * Math.cos(ang), hy + 6, Math.sin(ang) * R, hx, hy, 0, f);
+  const pl = m.players[rp.who], d = pl.dir, hx = S.p[rp.who].x, hy = GROUND - S.p[rp.who].y + 76, hz = S.p[rp.who].z;
+  const close = (ang, R, f) => lookAt(hx + d * R * Math.cos(ang), hy + 6, hz + Math.sin(ang) * R, hx, hy, hz, f);
   if (t <= P1) rp.cam = camLerp(base, close(0.45, 220, 760), ease(t / P1));
   else if (t <= P1 + P2) { const u = (t - P1) / P2; rp.cam = close(0.45 + u * 5.3, 220 - 115 * u, 760 + 60 * u); }
   else rp.cam = camLerp(close(5.75, 105, 820), base, ease((t - P1 - P2) / P3));
@@ -2226,6 +2315,7 @@ function replayTick(a) {
 // ------------------------------------------------------------ App hooks
 const _update = App.prototype.update;
 App.prototype.update = function () {
+  syncMusic(this);
   if (this.scene === "replay") { replayTick(this); return; }
   _update.call(this);
   const m = this.match; if (!m) return;
@@ -2312,9 +2402,11 @@ Menu.prototype.draw = function (top, cx) {
 
 // ------------------------------------------------------------ init (state, menus, view buttons)
 Object.assign(app, { view: "side", camCur: null, rp: null, recs: [], recN: 0, recSess: null });
-Object.assign(app.cfg, { replay: true, record: true, vidHud: true });
+Object.assign(app.cfg, { replay: true, record: true, vidHud: true, music: true });
+const musicBtn = button(() => `Music:  < ${app.cfg.music ? "ON" : "OFF"} >`, () => { app.cfg.music = !app.cfg.music; }, true);
+app.pauseMenu.buttons.splice(2, 0, musicBtn);
 const sm = app.settingsMenu.buttons;
-sm.splice(sm.length - 1, 0,
+sm.splice(sm.length - 1, 0, musicBtn,
   button(() => `Replays:  < ${app.cfg.replay ? "ON" : "OFF"} >`, () => { app.cfg.replay = !app.cfg.replay; }, true),
   button(() => `Record videos:  < ${app.cfg.record ? "ON" : "OFF"} >`, () => { app.cfg.record = !app.cfg.record; }, true));
 app.mainMenu.buttons.splice(4, 0, button("Match Videos (Download)", () => app.openVideos("menu")));
